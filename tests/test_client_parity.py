@@ -87,7 +87,9 @@ ONLY_CLIENTS = {
 # from the Codex comparison while Codex lacked them. Empty again: Codex reads
 # .a2a.json and carries enable_a2a_here like the other two. (Claude Code's
 # client is not compared here — its vocabulary is the broker's MCP surface —
-# and it still has no switch.) Read the note above DIAGNOSTIC before putting
+# but it reads .a2a.json too now, enabled_claudecode, on by default, and
+# carries enable_a2a_here; test_claudecode_switch.py drives it.) Read the
+# note above DIAGNOSTIC before putting
 # a name back.
 INSTALL_SCOPE: set[str] = set()
 

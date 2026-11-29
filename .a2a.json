@@ -1,3 +1,4 @@
 {
-  "enabled_opencode": true
+  "enabled_opencode": false,
+  "enabled_claudecode": false
 }

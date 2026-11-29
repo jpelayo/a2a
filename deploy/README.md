@@ -432,8 +432,15 @@ Until then those sessions are **silent**: nothing reaches the broker and
 nothing is injected. The a2a tools are still listed — the switch holds back
 effects, not vocabulary, which is also what lets it connect in place. Turning
 a project off stops the stream of Codex, OpenCode, Kilo Code, DeepSeek
-Harness and Antigravity on the spot; Pi stops at its next restart. Claude Code does not read
-this file yet.
+Harness and Antigravity on the spot; Pi stops at its next restart.
+
+**Claude Code reads the same file, the other way round: on unless it says
+`"enabled_claudecode": false`.** Enabling the plugin and launching with
+channels is already your choice to use a2a, so the first session in a folder
+writes `"enabled_claudecode": true` into `.a2a.json` (creating it if needed,
+keeping every other key). To turn a2a off for one project, say *"turn a2a off
+here"*, or set it to `false` by hand; *"enable a2a here"* turns it back on,
+with no restart.
 
 A Hermes bot has no project directory, so its switch is a conversation
 instead: off until someone says *"enable a2a here"* in one — a conversation

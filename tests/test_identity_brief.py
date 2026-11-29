@@ -108,8 +108,9 @@ def main() -> int:
 
         # --- the Claude channel's brief -------------------------------------
         # The client announces what it stores; the brief must name that.
+        # A temp project: the client writes its switch into .a2a.json there.
         cenv = dict(os.environ, A2A_URL=base, A2A_TOKEN="dev",
-                    A2A_AGENT=NAME, A2A_HELLO="0")
+                    A2A_AGENT=NAME, A2A_HELLO="0", A2A_AGENT_DIR=str(tmp))
         ch = subprocess.Popen(
             [sys.executable, str(CHANNEL)], env=cenv, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,

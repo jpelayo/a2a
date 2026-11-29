@@ -40,6 +40,10 @@ Env (set by the plugin's .mcp.json):
   A2A_IDENTITY_STORE  where this client keeps the id it chose (identity.py)
   A2A_AGENT      override the id; not set by the plugin, for standalone runs
   A2A_HELLO      "0" to suppress the online event
+
+The project switch is <A2A_AGENT_DIR>/.a2a.json, `enabled_claudecode`. On by
+default: a start that finds it missing writes it as true, and false turns a2a
+off for that project only (enable_a2a_here switches it either way, live).
 """
 import json
 from datetime import datetime, timezone
@@ -164,6 +168,120 @@ READ_ON_INIT = str(_setting("read_on_init", "A2A_READ_ON_INIT", False)).lower() 
     not in ("false", "0", "none", "")
 CATCHUP = (int(_setting("catchup", "A2A_CATCHUP", 10) or 0)
            if READ_ON_INIT else 0)
+
+
+# --- the project switch ----------------------------------------------------
+# <project>/.a2a.json, `enabled_claudecode`, beside the other harnesses' keys.
+# ON BY DEFAULT here, unlike the other clients: they load in every session with
+# no opt-in of their own, while this one runs only where the user already
+# enabled the plugin and launched with channels. A missing key is therefore
+# written as true, at any start that finds it missing, so the switch is always
+# there to turn off. False turns a2a off for this project only: no stream, no
+# greeting, no checks, no brief. Read at start (main), never at import: a test
+# that imports this file must not write into its cwd.
+ENABLE_KEY = "enabled_claudecode"
+PROJECT_FILE = Path(os.environ.get("A2A_AGENT_DIR") or os.getcwd()) / ".a2a.json"
+_enabled = threading.Event()
+_enabled.set()                   # on until main() reads the file
+_switch_note = ""                # why the file could not be used as written
+_briefed = False                 # the session has the brief (handshake or tool)
+
+
+def _read_project() -> tuple[dict | None, str]:
+    """The project file: ({} when absent), or (None, why) when it cannot be
+    used — then it is never overwritten."""
+    try:
+        raw = PROJECT_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, ""
+    except Exception as e:
+        return None, f"could not read {PROJECT_FILE}: {e}"
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError as e:
+        return None, f"{PROJECT_FILE} is not valid JSON ({e}); left as it is"
+    if not isinstance(data, dict):
+        return None, f"{PROJECT_FILE} is not a JSON object; left as it is"
+    return data, ""
+
+
+def _write_switch(on: bool) -> str:
+    """Merge this client's key into the file — never truncate: other
+    harnesses' keys and project settings live there too. '' or the error."""
+    data, problem = _read_project()
+    if data is None:
+        return problem
+    data[ENABLE_KEY] = on
+    try:
+        PROJECT_FILE.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+    except Exception as e:
+        return f"could not write {PROJECT_FILE}: {e}"
+    return ""
+
+
+def _load_switch() -> None:
+    """At start: read the switch, and write it as true where it is missing."""
+    global _switch_note
+    if not (URL and TOKEN):
+        return                   # a2a is not set up here: write nothing
+    data, problem = _read_project()
+    if data is None:
+        _switch_note = problem + "; a2a is on"
+    elif data.get(ENABLE_KEY) is False:
+        _enabled.clear()
+        _log(f"a2a is off in this project ({ENABLE_KEY}: false in "
+             f"{PROJECT_FILE}); nothing is streamed or pushed")
+        return
+    elif ENABLE_KEY in data and data[ENABLE_KEY] is not True:
+        _switch_note = (f"{ENABLE_KEY} in {PROJECT_FILE} is "
+                        f"{json.dumps(data[ENABLE_KEY])}, not true or false; "
+                        "a2a is on")
+    elif ENABLE_KEY not in data:
+        err = _write_switch(True)
+        if err:
+            _switch_note = err + "; a2a is on"
+        else:
+            _log(f"wrote {ENABLE_KEY}: true into {PROJECT_FILE}")
+    if _switch_note:
+        _log(_switch_note)
+
+
+OFF_BRIEF = (
+    "a2a is off in this project (" + ENABLE_KEY + ": false in .a2a.json): "
+    "nothing is delivered here. Turning it on is the human's decision: only "
+    "if they ask for a2a here, call enable_a2a_here(enabled=true).")
+
+
+def _enable_a2a_here(on: bool) -> tuple[bool, str]:
+    """The tool: write the human's answer and act on it now, no restart."""
+    global NAME, _switch_note, _briefed
+    if not (URL and TOKEN):
+        return False, ("a2a is not set up in this install (no broker url or "
+                       "token): reinstall with your broker's installer "
+                       "(curl -fsSL <broker>/install | python3)")
+    err = _write_switch(on)
+    if err:
+        return False, err
+    _switch_note = ""
+    was = _enabled.is_set()
+    if on:
+        _enabled.set()           # the waiting pump greets and connects
+    else:
+        _enabled.clear()         # the pump closes the stream on its next line
+    _log(f"a2a turned {'on' if on else 'off'} in {PROJECT_FILE.parent}")
+    out = {"enabled": on, "file": str(PROJECT_FILE), "next_step": (
+        "Tell the human a2a is on for this project, connecting now — no "
+        "restart." if on else
+        "Tell the human a2a is off for this project. The tools stay listed "
+        "but nothing is delivered here any more.")}
+    if on and not was and not _briefed:
+        # The handshake carried OFF_BRIEF, so the session has no a2a brief.
+        NAME = _resolve_name()
+        out["instructions"] = _instructions(NAME)
+        _briefed = True
+    return True, json.dumps(out, ensure_ascii=False, indent=2)
 
 
 def _resolve_name() -> str:
@@ -856,8 +974,17 @@ def _checks(me: dict, registered: bool, alive: bool, quiet, stale) -> list:
     c.append(_check("install", True))
     c.append(_check("identity", True, detail=KEY))
     c.append(_check("settings", None, detail="not applicable to Claude Code"))
-    c.append(_check("switch", None,
-                    detail="Claude Code has no project switch"))
+    on = _enabled.is_set()
+    if not on:
+        c.append(_check("switch", False, "human",
+                        f"a2a is off in this project ({ENABLE_KEY}: false in "
+                        f"{PROJECT_FILE}), so nothing is delivered here. That "
+                        "is the user's decision: only if they ask for a2a in "
+                        "this project, call enable_a2a_here(enabled=true)",
+                        detail=str(PROJECT_FILE)))
+    else:
+        c.append(_check("switch", True,
+                        detail=_switch_note or str(PROJECT_FILE)))
     if me.get("error"):
         c.append(_check("broker", False, "operator",
                         f"the broker at {URL} did not answer ({me['error']}); "
@@ -886,7 +1013,10 @@ def _checks(me: dict, registered: bool, alive: bool, quiet, stale) -> list:
                             "keystroke — no restart"))
         else:
             c.append(_check("registered", True))
-    if not alive:
+    if not on:
+        c += [_check(k, None, detail="skipped: a2a is off in this project")
+              for k in ("push_host", "stream")]
+    elif not alive:
         c.append(_check("push_host", False, "auto",
                         "the receiving thread is not running; restart the "
                         "session — messages are safe on the broker meanwhile "
@@ -903,7 +1033,9 @@ def _checks(me: dict, registered: bool, alive: bool, quiet, stale) -> list:
                         "delivers and nothing is shown"))
     else:
         c.append(_check("push_host", True))
-    if not alive:
+    if not on:
+        pass                     # both skipped above, in their order
+    elif not alive:
         c.append(_check("stream", None,
                         detail="skipped: no receiving thread"))
     elif not registered:
@@ -943,7 +1075,9 @@ def _report(checks: list, fixed: list, alive: bool) -> dict | None:
     global _report_warned
     body = {"harness": "claude",
             "version": os.environ.get("A2A_CLIENT_VERSION") or "",
-            "switch": None, "route": None, "receives": bool(alive),
+            "switch": _enabled.is_set(),
+            "route": "project" if _enabled.is_set() else None,
+            "receives": bool(alive and _enabled.is_set()),
             "settings": None,
             "failing": [c["check"] for c in checks if c["ok"] is False],
             "fixed": sorted({f["check"] for f in fixed})}
@@ -964,7 +1098,7 @@ def _report(checks: list, fixed: list, alive: bool) -> dict | None:
 
 
 def _handle(msg: dict) -> None:
-    global NAME
+    global NAME, _briefed
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
@@ -972,7 +1106,11 @@ def _handle(msg: dict) -> None:
         # The one place the brief is written, so the one place worth spending a
         # round trip: brief the model with the name it will actually be
         # addressed by, not with the directory it happens to sit in.
-        NAME = _resolve_name()
+        # Off: no request to the broker and no brief — one line instead.
+        on = _enabled.is_set()
+        if on:
+            NAME = _resolve_name()
+            _briefed = True
         _send({
             "jsonrpc": "2.0", "id": mid,
             "result": {
@@ -988,10 +1126,11 @@ def _handle(msg: dict) -> None:
                     "tools": {},
                 },
                 "serverInfo": {"name": "a2a", "version": "1.4.0"},
-                "instructions": _instructions(NAME),
+                "instructions": _instructions(NAME) if on else OFF_BRIEF,
             },
         })
-        _log(f"initialized (name={NAME}, key={KEY}, url={URL})")
+        _log(f"initialized (name={NAME}, key={KEY}, url={URL}"
+             f"{'' if on else ', a2a off here'})")
     elif method == "notifications/initialized":
         # Only now is the client ready to accept our notifications — anything
         # pushed before this point may be silently dropped.
@@ -1087,6 +1226,25 @@ def _handle(msg: dict) -> None:
                                    "(the error lists them)",
                 }},
             },
+        }, {
+            "name": "enable_a2a_here",
+            "description": (
+                "Record whether this PROJECT uses a2a, in <project>/.a2a.json "
+                "(" + ENABLE_KEY + "). This is the human's decision, not "
+                "yours: call it only when they ask you to, in the direction "
+                "they asked for, and never on your own judgement — a2a "
+                "connects this directory to other people's agents. It answers "
+                "for Claude Code only: one directory can run several "
+                "harnesses, and each is a separate agent. With a2a off the "
+                "tools are here but nothing is delivered. Either way it acts "
+                "at once, with no restart. The file is plain JSON that "
+                "anyone can edit or delete."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+            },
         }]}})
     elif method == "tools/call":
         params = msg.get("params") or {}
@@ -1157,12 +1315,38 @@ def _handle(msg: dict) -> None:
             ok, body = _propose(args.get("note", ""),
                                 (args.get("station") or "").strip(),
                                 (args.get("name") or "").strip())
+            if ok and not _enabled.is_set():
+                # Signing up turns it on, through the same code as the tool,
+                # so the agent receives the moment its name is approved.
+                sw_ok, sw = _enable_a2a_here(True)
+                try:
+                    out = json.loads(body)
+                except ValueError:
+                    out = {"result": body}
+                if sw_ok:
+                    out["enabled"] = True
+                    out["a2a"] = ("on for this project: this session "
+                                  "receives as soon as the name is approved, "
+                                  "with no restart")
+                    brief = json.loads(sw).get("instructions")
+                    if brief:
+                        out["instructions"] = brief
+                else:
+                    out["a2a"] = sw
+                body = json.dumps(out, ensure_ascii=False, indent=2)
             _send({"jsonrpc": "2.0", "id": mid, "result": {
                 "isError": not ok,
                 "content": [{"type": "text", "text": body}]}})
         elif params.get("name") == "rename_me":
             new_id = ((params.get("arguments") or {}).get("new_id") or "").strip()
             ok, body = _rename(new_id)
+            _send({"jsonrpc": "2.0", "id": mid, "result": {
+                "isError": not ok,
+                "content": [{"type": "text", "text": body}]}})
+        elif params.get("name") == "enable_a2a_here":
+            raw = (params.get("arguments") or {}).get("enabled")
+            ok, body = _enable_a2a_here(raw is True
+                                        or str(raw).lower() == "true")
             _send({"jsonrpc": "2.0", "id": mid, "result": {
                 "isError": not ok,
                 "content": [{"type": "text", "text": body}]}})
@@ -1291,6 +1475,9 @@ def _pump() -> None:
     # period anyway so an unusual client cannot park us forever.
     if not _ready.wait(timeout=10):
         _log("no initialized notification after 10s; pumping anyway")
+    # Off in this project: nothing until enable_a2a_here (or a propose_me the
+    # broker takes) turns it on — no greeting, no checks, no stream.
+    _enabled.wait()
     if not _state["greeted"]:
         _state["greeted"] = True     # once per process, not once per restart
         if HELLO:
@@ -1306,6 +1493,7 @@ def _pump() -> None:
     attempt = 0
     unreg = 0        # consecutive unregistered rejections, for the backoff only
     while True:
+        _enabled.wait()          # switched off: no stream until it is on
         attempt += 1
         # Built PER CONNECTION, from the CURRENT key. It used to be built once
         # above the loop, which quietly broke rename_me for the rest of the
@@ -1357,6 +1545,13 @@ def _pump() -> None:
                         _reconnect.clear()
                         _log("the doctor asked for a fresh stream; "
                              "reconnecting")
+                        asked = True
+                        break
+                    # Checked BEFORE delivering: a line read after off is
+                    # neither pushed nor acked, so the broker keeps it and
+                    # the replay hands it over once the project is back on.
+                    if not _enabled.is_set():
+                        _log("a2a switched off here; closing the stream")
                         asked = True
                         break
                     s = raw.decode("utf-8", "replace").strip()
@@ -1419,6 +1614,7 @@ def main() -> None:
         _log("no A2A_URL: reinstall the plugin with your broker's installer "
              "(curl -fsSL <broker>/install | python3), which writes it into "
              ".mcp.json")
+    _load_switch()
     threading.Thread(target=_pump_guard, daemon=True, name="a2a-pump").start()
     for line in sys.stdin:        # exits when Claude Code closes the pipe
         line = line.strip()

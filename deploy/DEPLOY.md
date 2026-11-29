@@ -243,6 +243,11 @@ mkdir -p ~/.claude/skills/a2a && \
 piped into `tar` — which only works where tar is libarchive (macOS), not with
 GNU tar. Use the tar.gz.
 
+a2a is on in every project where Claude Code runs it: the first session in a
+folder writes `"enabled_claudecode": true` into `<project>/.a2a.json`. Set it
+to `false` (or say "turn a2a off here") to silence one project; "enable a2a
+here" turns it back on, with no restart.
+
 ### MCP (Claude Code et al.)
 
 ```json
