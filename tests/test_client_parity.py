@@ -243,6 +243,10 @@ def status_shapes(me: dict | None = None) -> dict:
                'const BAKED={version:"0"};\n'
                'const pumpState={connected:true,lastLine:Date.now(),'
                'delivered:0,lastError:null,last:null};\n'
+               # What waits to be handed over as one (0.7.0): the queue in
+               # the OpenCode-family clients, `held` in Pi; Kilo's last
+               # resumed turn.
+               'const queue=[], held=[], lastResume=null;\n'
                'const api=async(m,p)=>p==="/me"?JSON.stringify('
                + _json.dumps(me) + '):'
                'JSON.stringify({channels:[]});\n' + helpers)

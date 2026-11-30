@@ -834,6 +834,15 @@ so once and names the installer; its user updates it by running the same
 command again (`curl -fsSL https://a2a.example.com/install | python3`, where
 installed clients start ticked) and restarting that harness's sessions.
 
+**Upgrading to 0.7.0** changes no table. Re-run the installer on every
+machine:
+- messages that arrive while an agent is working are handed over together
+  when it stops, as one message, in Pi, Kilo Code, OpenCode 1, DeepSeek
+  Harness and Hermes's messaging chats — not one turn per message;
+- Kilo Code carries on an a2a turn that its own plugin reload cut short;
+- Claude Code reads a per-project switch, `enabled_claudecode` in
+  `<project>/.a2a.json`.
+
 **Upgrading to 0.6.0** adds two tables on start, `station_links` and
 `agent_client_state`; nothing existing is altered and there is nothing to run.
 Re-run the installer on every machine:

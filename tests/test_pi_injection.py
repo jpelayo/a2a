@@ -110,9 +110,13 @@ const pi = {
   },
 }
 
+// Pi's ctx.isIdle(): false from the moment a run starts until it settles.
+const ctx = { isIdle: () => !running }
 const emit = async (name, ev) => {
-  for (const h of events[name] || []) await h(ev || { type: name }, {})
+  for (const h of events[name] || []) await h(ev || { type: name }, ctx)
 }
+// The run ends and nothing is left to continue: Pi's final idle.
+const settle = async () => { running = false; await emit("agent_settled") }
 
 // --- a fake broker: /me, /channels, and a /stream that sends BOTH messages
 // in one chunk, the way a replay after reconnect arrives.
@@ -194,14 +198,24 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="a2a-pi-"))
 
     # --- the reported bug, through the client's own delivery path ----------
-    out = run(tmp, "burst")
+    out = run(tmp, "burst", scenario="""
+      // The first message's run ends; the two held behind it go over now.
+      await settle()
+      await sleep(300)
+    """)
     check("the real extension loads and delivers from the stream",
           bool(out) and (out.get("turns") or out.get("queued")),
           str(out)[:300])
-    check("three messages in one chunk produce ONE turn, the rest queued — "
-          "not three concurrent prompts",
-          len(out.get("turns", [])) == 1 and len(out.get("queued", [])) == 2,
+    turns = out.get("turns", [])
+    check("three messages in one chunk: the first starts ONE turn and the "
+          "other two are held, not queued as a turn each — and never three "
+          "concurrent prompts",
+          len(turns) == 2 and out.get("queued") == [],
           str(out)[:400])
+    check("and the two held ones go over TOGETHER when the run settles",
+          len(turns) == 2 and "2 messages arrived" in turns[1]
+          and "two" in turns[1] and "three" in turns[1],
+          str(turns)[:400])
     check("and NO <runtime> error is produced, which is the whole complaint",
           out.get("runtimeErrors") == [],
           str(out.get("runtimeErrors"))[:300])

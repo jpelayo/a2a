@@ -113,6 +113,22 @@ const PROMPT_TIMEOUT_MS =
 // letting the events take over.
 const BRIEF_RETRY_MS = 2_000
 const BRIEF_GIVE_UP_MS = 30_000
+// Messages that arrive while the agent works are held, then handed over
+// together when it goes idle: dsh starts a turn per follow-up, and takes ONE
+// queued follow-up per turn (agent-loop inbox.ts claim: next-turn 0..1), so
+// a burst handed over one by one was a turn per message. At most this many,
+// or this many characters, go in one hand-off; the rest wait for the next
+// idle.
+const BATCH_MAX = 20
+const BATCH_CHARS = 24 * 1024
+/** One hand-off from several envelopes. A single message is exactly its
+ *  envelope; two or more get one line saying how many, then each, in arrival
+ *  order. The same shape in every client. */
+function batchText(texts) {
+  if (texts.length === 1) return texts[0]
+  return `[a2a] ${texts.length} messages arrived while you were working:\n\n` +
+    texts.join("\n\n")
+}
 // THIS PROCESS — not this plugin instance. The channel check runs when the
 // Host starts (`dsh web`, or the Desktop app's Host process), or when a
 // project is first used in it; dsh recomposing the profile and applying this
@@ -751,9 +767,25 @@ async function core(host) {
    *  they queue into the agent's inbox. The timeout is belt and braces: no
    *  future change may ever be able to wedge the queue again.
    *
-   *  No busy check here, unlike Kilo's client: dsh's followup on a running
-   *  agent QUEUES an ordinary turn for after the current one, so nothing a
-   *  human started is cut short. */
+   *  dsh's followup on a running agent QUEUES an ordinary turn for after the
+   *  current one, so nothing a human started is cut short — but it takes one
+   *  queued follow-up per turn, so a burst handed over during a turn was a
+   *  turn per message afterwards. So a text that would start a turn is held
+   *  while the agent runs (held()), and drain() hands everything held over as
+   *  one at the idle that agent/status announces. */
+  async function held(id) {
+    if (typeof host.busy !== "function" || !id) return false
+    try {
+      return !!(await host.busy(id))
+    } catch (e) {
+      log("error", `could not read the agent's status: ${e}`)
+      return false
+    }
+  }
+
+  // False when the agent was running and the text was NOT handed over; the
+  // caller keeps it for the next idle. Anything else means it went (or was
+  // deliberately dropped, as for a subagent).
   async function say(text, opts = {}, id = sessionID) {
     // Explicit target, because the caller's idea of "the session" and the
     // module's can differ by the time an await returns: brief() memoises per
@@ -764,6 +796,12 @@ async function core(host) {
       return
     }
     if (stopped) return
+    // noReply is dsh's inject: it joins the next step and wakes nothing, so
+    // there is no turn to save it for.
+    if (!opts.noReply && await held(id)) {
+      log("info", `session ${id} is running a turn: holding until it is idle`)
+      return false
+    }
     const call = Promise.resolve().then(() =>
       host.prompt(id, text, { noReply: !!opts.noReply }))
     let timer
@@ -984,24 +1022,69 @@ async function core(host) {
 
     const target = sessionID
     injecting = true
+    let failed = false
     try {
       // Issued before the messages so it lands first, awaited only as far as
       // the server accepting it. What must never happen again is the queue
       // waiting on a model to finish thinking.
       await brief(target)
-      while (queue.length) {
-        const item = queue.shift()
-        await say(item.text, {}, target)
-        log("info", `injected ${item.id || "(status)"} into ${target}`)
-        // Received means received: the session has taken it.
-        if (item.id) toAck.add(item.id)
+      if (queue.length) {
+        // Everything waiting goes over as ONE follow-up, up to the cap: dsh
+        // takes one queued follow-up per turn, so one by one a burst was a
+        // turn per message.
+        const part = []
+        let chars = 0
+        for (const item of queue) {
+          if (part.length >= BATCH_MAX) break
+          if (part.length && chars + item.text.length > BATCH_CHARS) break
+          part.push(item)
+          chars += item.text.length
+        }
+        // Taken off the queue only once the agent has it. Shifted first, a
+        // refused message was gone from the queue while its id stayed in
+        // `seen`, so the broker's replay was skipped as "already injected".
+        if (await say(batchText(part.map((i) => i.text)), {}, target) === false) {
+          // Running: left at the front, untouched and unacked. agent/status
+          // idle at the end of the turn drains it.
+          log("info", `holding ${queue.length} message(s) for ${target}`)
+        } else {
+          queue.splice(0, part.length)
+          retryMs = RECONNECT_MS
+          log("info", `injected ${part.length === 1
+            ? part[0].id || "(status)"
+            : `${part.length} messages as one`} into ${target}` +
+            (queue.length ? `; ${queue.length} more at the next idle` : ""))
+          // Received means received: the session has taken it.
+          for (const item of part) if (item.id) toAck.add(item.id)
+        }
+        // The rest, if any, waits for this turn's idle.
       }
     } catch (e) {
-      log("error", `inject failed: ${e}`)
+      failed = true
+      log("error", `inject failed: ${e} — kept, ${queue.length} message(s) waiting`)
+      // The target may be what was refused: ask again next time.
+      if (sessionID === target) sessionID = null
     } finally {
       injecting = false
     }
     await flushAcks()
+    if (failed) retryLater()
+  }
+
+  // One pending retry of a refused hand-off, backing off from RECONNECT_MS to
+  // 5 minutes; a success resets it. A wake event or a new message may drain
+  // sooner. sleep() ends early on stop(), and drain() then does nothing.
+  let retryMs = RECONNECT_MS
+  let retrying = false
+  function retryLater() {
+    if (retrying || stopped) return
+    retrying = true
+    const wait = retryMs
+    retryMs = Math.min(retryMs * 2, 300_000)
+    void sleep(wait).then(() => {
+      retrying = false
+      return drain()
+    })
   }
 
   /** Confirm everything the session has taken, in one call.
@@ -1011,14 +1094,17 @@ async function core(host) {
    *  is idempotent. */
   async function flushAcks() {
     if (!toAck.size) return
+    // Taken out before the call, so two flushes at once do not send the same
+    // ids twice; put back if the call fails.
     const ids = [...toAck]
+    ids.forEach((id) => toAck.delete(id))
     try {
       await api("POST", "/ack", { ids })
     } catch (e) {
+      ids.forEach((id) => toAck.add(id))
       log("error", `ack of ${ids.length} message(s) failed: ${e}; will retry`)
       return
     }
-    ids.forEach((id) => toAck.delete(id))
     log("info", `acked ${ids.length} message(s)`)
   }
 
@@ -1496,6 +1582,8 @@ async function core(host) {
           delivered_this_session: pumpState.delivered,
           last_delivery: pumpState.last,
           last_error: pumpState.lastError,
+          // Arrived while the agent was running; handed over together at idle.
+          held: queue.length,
         },
         // Local only, deliberately: /pending MARKS MESSAGES READ, so a status
         // call that counted the inbox would consume it. Use my_pending to read.
@@ -2104,6 +2192,15 @@ async function dsh(ctx) {
             directory: s.cwd,
             time: { updated: updated(s.updatedAt) },
           })),
+        // Whether that session's agent is mid-turn: a LIVE agent whose status
+        // is "running" (agent-loop agent.ts: idle or maintenance read
+        // "idle", anything else "running"). A session with no live agent is
+        // not running, and is not resumed just to ask.
+        busy: async (id) => {
+          const live = Array.from(ctx.agents?.list?.() || [])
+            .find((a) => (a?.id || a?.session?.id) === id)
+          return live?.status === "running"
+        },
         prompt: async (id, text, { noReply }) => {
           const res = await controller.resolveAgent(id)
           if (!res?.agent) {

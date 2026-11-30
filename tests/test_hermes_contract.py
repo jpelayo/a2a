@@ -168,6 +168,36 @@ def is_property(fn) -> bool:
                ("property", "cached_property") for d in fn.decorator_list)
 
 
+def batching(src: Path) -> None:
+    """What the plugin's batching (0.7.0) relies on: app conversations merge
+    queued text themselves; a gateway admits each injection as its own turn;
+    on_session_end ends every run, where post_llm_call ends successful ones
+    only."""
+    def read(rel):
+        p = src / rel
+        return p.read_text() if p.is_file() else ""
+
+    plugins = read("hermes_cli/plugins.py")
+    client = (Path(__file__).resolve().parent.parent / "deploy" / "plugin"
+              / "hermes" / "__init__.py").read_text()
+    check("on_session_end is a valid hook, and the plugin registers it",
+          '"on_session_end"' in plugins
+          and 'register_hook("on_session_end"' in client, "")
+    doc = read("website/docs/developer-guide/plugins/index.md")
+    check("on_session_end fires at the end of EVERY run_conversation; "
+          "post_llm_call only after successful turns — why the hold ends on "
+          "the first", "End of every `run_conversation` call" in doc
+          and "successful turns only" in doc, "")
+    check("an app conversation's queue merges text losslessly — so the "
+          "desktop route needed no batching of its own",
+          "share a slot and merge losslessly"
+          in read("tui_gateway/session_auto_continue.py"), "")
+    check("a gateway admits a plugin's message as one FIFO admission — a turn "
+          "per message, which the plugin's hold turns into one",
+          "The scope one claimed FIFO admission executes in"
+          in read("gateway/run_plugin_injection.py"), "")
+
+
 def gateway_chats(src: Path) -> None:
     """A Hermes that runs its chats in a gateway: where a chat runs, what its
     turn binds, and what the plugin and the installer rely on there."""
@@ -663,6 +693,7 @@ def main() -> int:
           re.search(r"_get_enabled_set\s*=.*\"plugins\",\s*\"enabled\"",
                     text_of("hermes_cli/plugins_cmd.py")) is not None, "")
     gateway_chats(src)
+    batching(src)
 
     # plugin.yaml: every key the plugin's manifest uses is one Hermes reads.
     manifest_src = ""

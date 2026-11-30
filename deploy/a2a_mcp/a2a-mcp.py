@@ -133,7 +133,12 @@ from starlette.routing import Mount, Route
 # config.yaml, which a cloned bot copies), ignores settings and baked ids
 # copied from another bot, and accepts "tui"-tagged conversations. Clients
 # must update to carry the doctor.
-VERSION = "0.6.0"
+# 0.7.0: no schema change. Clients hand over messages that arrived while the
+# agent was busy as ONE message when it goes idle (Pi, Kilo, OpenCode 1, dsh,
+# Hermes's gateway chats), instead of a turn per message; Kilo carries on a
+# turn its own reload cut short; Claude Code has a per-project switch. Every
+# install has to update to get them.
+VERSION = "0.7.0"
 
 # Storage is MariaDB (A2A_DB_HOST and friends, defined with the pool below).
 # A2A_DB_FILE survives as one thing only: where `migrate` starts looking for a

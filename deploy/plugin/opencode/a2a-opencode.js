@@ -105,6 +105,20 @@ const PROMPT_TIMEOUT_MS =
 // letting the events take over.
 const BRIEF_RETRY_MS = 2_000
 const BRIEF_GIVE_UP_MS = 30_000
+// What waits in the queue goes over as ONE message, up to this many, or this
+// many characters; the rest goes next. V1 also holds while the session runs
+// a turn (host.busy), so a burst during a turn is one turn after it. V2
+// steers into the running turn instead, as a human typing mid-turn does.
+const BATCH_MAX = 20
+const BATCH_CHARS = 24 * 1024
+/** One hand-off from several envelopes. A single message is exactly its
+ *  envelope; two or more get one line saying how many, then each, in arrival
+ *  order. The same shape in every client. */
+function batchText(texts) {
+  if (texts.length === 1) return texts[0]
+  return `[a2a] ${texts.length} messages arrived while you were working:\n\n` +
+    texts.join("\n\n")
+}
 // THIS PROCESS — not this plugin instance. The channel check runs when the CLI
 // starts, and the plugin lives in the CLI's process: OpenCode 1's own, or
 // OpenCode 2's per-launch server once its background service is disabled
@@ -756,6 +770,25 @@ async function core(host) {
    *  exactly the boot case. V2's session.prompt returns on accept too ("admit
    *  one input and schedule execution"). The timeout is belt and braces: no
    *  future SDK change may ever be able to wedge the queue again. */
+  /** Whether that session is mid-turn — asked only where the host can say
+   *  (V1, `GET /session/status`). V1 takes a prompt sent into a running turn
+   *  as the next one and cuts the running turn short for it, as Kilo, its
+   *  fork, does; so nothing is handed over until the session is idle, and the
+   *  idle event drains everything held as one message. V2 has no `busy`: its
+   *  "steer" joins the running turn, as a human typing mid-turn does. */
+  async function held(id) {
+    if (typeof host.busy !== "function" || !id) return false
+    try {
+      return !!(await host.busy(id))
+    } catch (e) {
+      log("error", `could not read the session's status: ${e}`)
+      return false
+    }
+  }
+
+  // False when the session was busy and the text was NOT handed over; the
+  // caller keeps it for the next idle. Anything else means it went (or was
+  // deliberately dropped, as for a subagent).
   async function say(text, opts = {}, id = sessionID) {
     // Explicit target, because the caller's idea of "the session" and the
     // module's can differ by the time an await returns: brief() memoises per
@@ -766,6 +799,10 @@ async function core(host) {
       return
     }
     if (stopped) return
+    if (await held(id)) {
+      log("info", `session ${id} is running a turn: holding until it is idle`)
+      return false
+    }
     const call = Promise.resolve().then(() =>
       host.prompt(id, text, { noReply: !!opts.noReply }))
     let timer
@@ -781,6 +818,7 @@ async function core(host) {
     } finally {
       clearTimeout(timer)
     }
+    return true
   }
 
   /** Put the brief in front of the agent once per session, whether or not
@@ -984,17 +1022,36 @@ async function core(host) {
       // waiting on a model to finish thinking.
       await brief(target)
       while (queue.length) {
+        // Everything waiting goes over as ONE message, up to the cap: one by
+        // one, a burst held through a V1 turn was a turn per message after
+        // it, the last answered long after it came.
+        const part = []
+        let chars = 0
+        for (const item of queue) {
+          if (part.length >= BATCH_MAX) break
+          if (part.length && chars + item.text.length > BATCH_CHARS) break
+          part.push(item)
+          chars += item.text.length
+        }
         // Taken off the queue only once the session has it. A message shifted
         // first and then refused was gone from the queue while its id stayed
         // in `seen`, so the broker's replay was skipped as "already injected"
         // and nothing showed it until the plugin reloaded.
-        const item = queue[0]
-        await say(item.text, {}, target)
-        queue.shift()
+        if (await say(batchText(part.map((i) => i.text)), {}, target) === false) {
+          // Busy (V1): left at the front, untouched and unacked. The idle
+          // event at the end of the turn drains it.
+          log("info", `holding ${queue.length} message(s) for ${target}`)
+          break
+        }
+        queue.splice(0, part.length)
         retryMs = RECONNECT_MS
-        log("info", `injected ${item.id || "(status)"} into ${target}`)
+        log("info", `injected ${part.length === 1
+          ? part[0].id || "(status)"
+          : `${part.length} messages as one`} into ${target}`)
         // Received means received: the session has taken it.
-        if (item.id) toAck.add(item.id)
+        for (const item of part) if (item.id) toAck.add(item.id)
+        // V1: the turn this started makes the session busy, so the next part
+        // is held for its idle. V2: it steers into that turn.
       }
     } catch (e) {
       failed = true
@@ -1030,14 +1087,17 @@ async function core(host) {
    *  is idempotent. */
   async function flushAcks() {
     if (!toAck.size) return
+    // Taken out before the call, so two flushes at once do not send the same
+    // ids twice; put back if the call fails.
     const ids = [...toAck]
+    ids.forEach((id) => toAck.delete(id))
     try {
       await api("POST", "/ack", { ids })
     } catch (e) {
+      ids.forEach((id) => toAck.add(id))
       log("error", `ack of ${ids.length} message(s) failed: ${e}; will retry`)
       return
     }
-    ids.forEach((id) => toAck.delete(id))
     log("info", `acked ${ids.length} message(s)`)
   }
 
@@ -1473,6 +1533,9 @@ async function core(host) {
           delivered_this_session: pumpState.delivered,
           last_delivery: pumpState.last,
           last_error: pumpState.lastError,
+          // Waiting to be handed over: held through a V1 turn, or queued
+          // behind a hand-off in progress. They go together.
+          held: queue.length,
         },
         // Local only, deliberately: /pending MARKS MESSAGES READ, so a status
         // call that counted the inbox would consume it. Use my_pending to read.
@@ -2030,6 +2093,16 @@ async function server({ client, directory }) {
         throw new Error(`prompt refused: ${JSON.stringify(res.error).slice(0, 200)}`)
       }
       return res
+    },
+    // GET /session/status: sessionID -> {type: idle|busy|retry}, an idle
+    // session absent — the same endpoint Kilo, OpenCode 1's fork, serves. An
+    // SDK without it throws, held() reads that as "not busy", and delivery is
+    // what it was before.
+    busy: async (id) => {
+      const res = await client.session.status()
+      const map = res && typeof res === "object" && "data" in res ? res.data : res
+      const type = map?.[id]?.type
+      return type === "busy" || type === "retry"
     },
   })
   if (!a2a) return {}

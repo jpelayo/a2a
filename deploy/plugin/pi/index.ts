@@ -279,6 +279,21 @@ function envelope(m: Msg): string {
   return `<channel ${bits.join(" ")}>${m.text}</channel>`;
 }
 
+// Messages that arrive while the agent works are held, then handed over
+// together when it stops: one message, one turn. At most this many, or this
+// many characters, go in one hand-off; the rest wait for the next idle.
+const BATCH_MAX = 20;
+const BATCH_CHARS = 24 * 1024;
+
+/** One hand-off from several envelopes. A single message is exactly its
+ *  envelope; two or more get one line saying how many, then each, in arrival
+ *  order. The same shape in every client. */
+function batchText(texts: string[]): string {
+  if (texts.length === 1) return texts[0];
+  return `[a2a] ${texts.length} messages arrived while you were working:\n\n` +
+    texts.join("\n\n");
+}
+
 export default function (pi: ExtensionAPI) {
   const project = process.cwd();
   const dir = project.split(/[/\\]/).filter(Boolean).pop() || "agent";
@@ -618,14 +633,16 @@ export default function (pi: ExtensionAPI) {
 
   async function flushAcks() {
     if (!toAck.size) return;
+    // Taken out before the call, so two flushes at once (a hand-off and a
+    // settle) do not send the same ids twice; put back if the call fails.
     const ids = [...toAck];
+    ids.forEach((id) => toAck.delete(id));
     try {
       await api("POST", "/ack", { ids });
     } catch (e) {
+      ids.forEach((id) => toAck.add(id));
       log(`ack of ${ids.length} message(s) failed: ${e}; will retry`);
-      return;
     }
-    ids.forEach((id) => toAck.delete(id));
   }
 
   /** What has been said in the rooms this agent belongs to, most recent last.
@@ -679,27 +696,33 @@ export default function (pi: ExtensionAPI) {
    *  `sendMessage` picks its branch synchronously instead:
    *
    *    a run is active  ->  queued as a follow-up. A plain enqueue; it cannot
-   *                         throw, and Pi drains the whole queue into ONE
-   *                         continuation, so a burst is one turn.
+   *                         throw. Pi's `followUpMode` decides how the queue
+   *                         drains, and its default is "one-at-a-time": each
+   *                         queued follow-up is a turn of its own.
    *    idle             ->  starts the turn, setting its own busy flag as the
    *                         first thing it does.
    *
    *  Branch and flag-set happen in the same tick, so two deliveries can never
    *  both take the idle path. The race is closed by construction rather than
-   *  guarded against, which is why the queue, the `settled` mirror and its
-   *  watchdog are all gone.
+   *  guarded against.
+   *
+   *  A burst is NOT left to Pi's queue: with the default mode, N messages
+   *  that arrived during a run were N turns afterwards, the last answered
+   *  long after it came. deliver() holds them while Pi is busy and hands them
+   *  over here as one text when it settles (see held / flushHeld).
    *
    *  The model sees no difference: Pi converts a custom message to a user
    *  message before it reaches the provider. The human does — `display: true`
    *  renders it in Pi's own labelled block, so channel traffic stops looking
    *  like something they typed. */
-  function handOff(text: string, id?: string) {
+  function handOff(text: string, ids: string[] = []) {
     // Stopped: this instance's `pi` is stale and throws. Not ours to deliver
     // any more — left unacked, the replacement's catch-up hands it over.
     if (stopped) return;
     const fresh = !briefed;
     const body = briefed ? text : `${instructions(name)}\n\n${text}`;
     briefed = true;
+    const trigger = !humanTurnPending;
     try {
       pi.sendMessage(
         { customType: "a2a", content: body, display: true },
@@ -707,7 +730,7 @@ export default function (pi: ExtensionAPI) {
         // flight — see humanTurnPending. An idle session then takes
         // sendMessage's last branch and appends this to the context, and
         // their turn, starting immediately, picks it up.
-        { triggerTurn: !humanTurnPending, deliverAs: "followUp" },
+        { triggerTurn: trigger, deliverAs: "followUp" },
       );
     } catch (e) {
       // Should not happen — the branch it takes cannot throw — but a client
@@ -715,12 +738,101 @@ export default function (pi: ExtensionAPI) {
       log(`could not hand over to the session: ${e}`);
       return;
     }
+    // A turn was asked for, so Pi is busy from here until agent_settled —
+    // whether or not this Pi offers ctx.isIdle() to say so.
+    if (trigger) {
+      running = true;
+      ownStartAt = Date.now();
+    }
     // The instructions rode in with this message, so the session has them.
     if (fresh) void rememberBrief();
     // Received means received: the session has it. Waiting for the model to
     // remember ack_messages is how an inbox fills up forever.
-    if (id) toAck.add(id);
+    for (const id of ids) toAck.add(id);
     void flushAcks();
+  }
+
+  // --- holding while Pi works -----------------------------------------------
+  // Messages that arrived while Pi was busy, not yet handed over and NOT
+  // acked: a quit or reload leaves them on the broker, whose replay brings
+  // them to the next instance.
+  const held: { text: string; id?: string }[] = [];
+  // Busy, as far as events say: agent_start, or a turn this client asked for,
+  // until agent_settled (Pi's final idle: no retry, compaction or queued
+  // continuation left). ctx.isIdle() is asked first where Pi provides it.
+  let running = false;
+  let ownStartAt = 0;
+  let sawStart = false;
+  let liveCtx: any = null;
+  // A turn this client asked for that never announced itself (no agent_start)
+  // must not hold mail forever.
+  const OWN_START_CEILING_MS = 15_000;
+  let heldTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Pi's own answer wins where it gives one. The only exception is the
+  // moment after this client asked for a turn: a turn asked for from
+  // agent_settled starts once the settled handlers return, so for that
+  // instant Pi still reads idle.
+  const OWN_START_GRACE_MS = 2_000;
+
+  function busy(): boolean {
+    if (running && !sawStart && ownStartAt &&
+        Date.now() - ownStartAt > OWN_START_CEILING_MS) {
+      running = false;
+    }
+    try {
+      if (liveCtx && typeof liveCtx.isIdle === "function") {
+        if (!liveCtx.isIdle()) return true;
+        return !sawStart && ownStartAt > 0 &&
+          Date.now() - ownStartAt < OWN_START_GRACE_MS;
+      }
+    } catch {
+      // A stale ctx: the events still say.
+    }
+    return running;
+  }
+
+  /** Hand over what was held, as ONE message, if Pi is idle. Over the cap,
+   *  the rest stays held: the turn this starts makes Pi busy, and its
+   *  agent_settled hands over the next part. */
+  function flushHeld() {
+    if (!held.length || stopped) return;
+    if (!ENABLED) {
+      // Switched off: not ours to inject. Forgotten here and unacked, so the
+      // broker's replay brings them back once the project is on again.
+      for (const h of held) if (h.id) seen.delete(h.id);
+      log(`a2a is off: ${held.length} held message(s) left on the broker`);
+      held.length = 0;
+      return;
+    }
+    if (busy()) return;
+    const part: { text: string; id?: string }[] = [];
+    let chars = 0;
+    while (held.length && part.length < BATCH_MAX) {
+      const n = held[0].text.length;
+      if (part.length && chars + n > BATCH_CHARS) break;
+      part.push(held.shift()!);
+      chars += n;
+    }
+    log(`handing over ${part.length} held message(s) as one` +
+        (held.length ? `; ${held.length} more after this turn` : ""));
+    handOff(batchText(part.map((h) => h.text)),
+            part.map((h) => h.id).filter((id): id is string => !!id));
+  }
+
+  // A safety net, only while something is held: an idle Pi whose settle event
+  // this instance missed still gets its mail within seconds.
+  function watchHeld() {
+    if (heldTimer || stopped) return;
+    heldTimer = setInterval(() => {
+      if (!held.length || stopped) {
+        if (heldTimer) clearInterval(heldTimer);
+        heldTimer = null;
+        return;
+      }
+      flushHeld();
+    }, 5_000);
+    (heldTimer as any).unref?.();
   }
 
   // The one race sendMessage cannot close on its own. While the human's Enter
@@ -740,7 +852,17 @@ export default function (pi: ExtensionAPI) {
         Date.now() - humanTurnSince > HUMAN_TURN_CEILING_MS) {
       humanTurnPending = false;
     }
-    handOff(text, id);
+    // Pi is working: hold it, to go over with whatever else arrives before
+    // the run settles. Each one handed to Pi's queue now would be a turn of
+    // its own afterwards.
+    if (busy() || held.length) {
+      held.push({ text, id });
+      log(`holding ${held.length} message(s) until Pi settles`);
+      watchHeld();
+      flushHeld();          // a no-op while busy; drains a backlog when idle
+      return;
+    }
+    handOff(text, id ? [id] : []);
   }
 
   /** Say so, once, if this install is older than what the broker serves.
@@ -1067,13 +1189,22 @@ export default function (pi: ExtensionAPI) {
 
   // Their run has actually begun, or has finished: either way the window is
   // shut and sendMessage's own branch is authoritative again.
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event: any, ctx: any) => {
     humanTurnPending = false;
+    running = true;
+    sawStart = true;
+    if (ctx) liveCtx = ctx;
   });
-  pi.on("agent_settled", () => {
+  // Pi's final idle: no retry, compaction or queued continuation is left
+  // (agent_end is not that). What was held goes over now, as one message;
+  // a turn asked for here starts once every settled handler has returned.
+  pi.on("agent_settled", (_event: any, ctx: any) => {
     humanTurnPending = false;
-    // Nothing to drain: Pi holds the queue now, and it delivers what it holds
-    // as a continuation of the run that just ended.
+    running = false;
+    sawStart = false;
+    ownStartAt = 0;
+    if (ctx) liveCtx = ctx;
+    flushHeld();
     void flushAcks();
   });
 
@@ -1085,6 +1216,13 @@ export default function (pi: ExtensionAPI) {
     if (stopped) return;
     stopped = true;
     halt.abort();
+    if (heldTimer) clearInterval(heldTimer);
+    heldTimer = null;
+    // Held, never handed over, never acked: the broker replays them to the
+    // next instance.
+    if (held.length) log(`${held.length} held message(s) left on the broker`);
+    held.length = 0;
+    liveCtx = null;
     log(`a2a stopping: ${event?.reason || "session ended"}`);
     void flushAcks();
   });
@@ -1094,6 +1232,9 @@ export default function (pi: ExtensionAPI) {
     // A Pi that sends no reason predates it: treat the start as a launch,
     // which is what this client always did.
     startReason = String(event?.reason || "startup");
+    // Asked later whether Pi is idle (ctx.isIdle()), so a burst that
+    // arrives during a run is held instead of queued one turn each.
+    if (ctx) liveCtx = ctx;
     // Read first, before anything can return: the tools ask it too. The
     // getter asserts the runner is active, hence the try.
     try {
@@ -1315,6 +1456,8 @@ export default function (pi: ExtensionAPI) {
           delivered_this_session: pumpState.delivered,
           last_delivery: pumpState.last,
           last_error: pumpState.lastError,
+          // Arrived while Pi was busy; handed over together when it settles.
+          held: held.length,
         },
         // Local only, deliberately: /pending MARKS MESSAGES READ, so a status
         // call that counted the inbox would consume it. Use my_pending to read.

@@ -181,6 +181,16 @@ GATE_POLL_S = 5.0
 # covers a broker killed too hard to return what a closed stream took — with
 # margin; tests/test_hermes_delivery.py pins that.
 T_UNSEEN = float(os.environ.get("A2A_HERMES_UNSEEN") or 480)
+# Messages that arrive while the route's chat runs a turn are held, then
+# handed over together when it ends: a messaging gateway admits each injected
+# message as its own FIFO turn (gateway/run_plugin_injection.py), so a burst
+# was a turn per message. At most this many, or this many characters, go in
+# one hand-off; the rest wait for the next turn's end.
+BATCH_MAX = 20
+BATCH_CHARS = 24 * 1024
+# A turn whose end this process never heard about (on_session_end) stops
+# holding mail after this long.
+BUSY_MAX_S = 15 * 60.0
 ACK_RETRY_MIN_S = 2.0
 ACK_RETRY_MAX_S = 60.0
 LOG_MAX = 512 * 1024
@@ -949,6 +959,16 @@ def envelope(m):
     return f'<channel {" ".join(attrs)}>{m.get("text") or ""}</channel>'
 
 
+def batch_text(texts):
+    """One hand-off from several envelopes. A single message is exactly its
+    envelope; two or more get one line saying how many, then each, in arrival
+    order. The same shape in every client."""
+    if len(texts) == 1:
+        return texts[0]
+    return (f"[a2a] {len(texts)} messages arrived while you were working:\n\n"
+            + "\n\n".join(texts))
+
+
 # Only an a2a envelope's own id: a bare id="…" elsewhere in a turn is not ours.
 ENVELOPE_ID = re.compile(r'<channel source="a2a"[^>]*?\sid="([^"]+)"')
 
@@ -1399,6 +1419,13 @@ class A2AHermes:
         # so a request made before a reconnect never cuts the next one.
         self._reconnect = threading.Event()
         self._threads: list[threading.Thread] = []
+        # The route's chat is running a turn: from its pre_llm_call until its
+        # on_session_end (the end of every run, completed or interrupted).
+        # Messages arriving meanwhile wait in _held — in deliveries as
+        # "held", unacked — and go over as ONE text when it ends.
+        self._busy_sid = None
+        self._busy_since = 0.0
+        self._held: list[tuple[str, str]] = []   # (msg id, envelope)
         # The hold (see _Hold): this plugin's transport on the route
         # conversation in the dashboard, and the doctor's view of it. Changed
         # under _hold_lock only (the hold thread, and stop()).
@@ -1430,6 +1457,7 @@ class A2AHermes:
                      "(curl -fsSL <broker>/install | python3)")
             return
         ctx.register_hook("pre_llm_call", self.pre_llm_call)
+        ctx.register_hook("on_session_end", self.on_session_end)
         ctx.on_unload(self.stop)
         # The hold thread starts in EVERY process and decides on each tick:
         # it can tell a dashboard only once the dashboard is up. `hermes
@@ -2442,6 +2470,20 @@ class A2AHermes:
         self._closed_since = None
         return None
 
+    def _refused(self):
+        """Hermes refused an injection: how long until the stream reopens and
+        the broker offers what was refused again."""
+        if self._closed_since is not None:
+            self.log("the a2a conversation is not open in the Hermes app; "
+                     "closing the stream until it is — messages wait on the "
+                     "broker")
+            return PEEK_S
+        self._rejections += 1
+        wait = min(ACK_RETRY_MAX_S, RECONNECT_S * 2 ** (self._rejections - 1))
+        self.log(f"the gateway refused the injection; reconnecting in "
+                 f"{wait:.0f}s, and the broker will offer it again")
+        return wait
+
     def _pump(self):
         """One connection. Returns how long to wait before the next."""
         self.resolve_name()
@@ -2487,19 +2529,12 @@ class A2AHermes:
                         return 0 if why.endswith("reconnecting") else 1
                     line = raw.decode("utf8", "replace").strip()
                     if line and not self._deliver(line, stream_key):
-                        if self._closed_since is not None:
-                            self.log("the a2a conversation is not open in "
-                                     "the Hermes app; closing the stream "
-                                     "until it is — messages wait on the "
-                                     "broker")
-                            return PEEK_S
-                        self._rejections += 1
-                        wait = min(ACK_RETRY_MAX_S,
-                                   RECONNECT_S * 2 ** (self._rejections - 1))
-                        self.log(f"the gateway refused the injection; "
-                                 f"reconnecting in {wait:.0f}s, and the "
-                                 f"broker will offer it again")
-                        return wait
+                        return self._refused()
+                    # Every line — a keepalive too, at most STREAM_KEEPALIVE
+                    # apart — is a chance to hand over what the route's
+                    # finished turn left held.
+                    if self._held and not self._flush_held():
+                        return self._refused()
                     if self._sweep_unseen():
                         self.log("a message the gateway accepted never "
                                  "reached a turn; reopening the stream so the "
@@ -2646,6 +2681,15 @@ class A2AHermes:
             d = self.deliveries.get(mid)
             if d is not None and d["state"] != "awaiting_replay":
                 return True          # already in hand: a replay of it
+            # The route's chat is mid-turn, or others already wait: held, to
+            # go over together when the turn ends (_flush_held). Unacked, so
+            # a quit leaves it on the broker.
+            if self._route_busy() or self._held:
+                self.deliveries[mid] = {"state": "held", "agent": stream_key,
+                                        "t": time.time()}
+                self._held.append((mid, envelope(msg)))
+                self.state["last"] = f"{msg.get('channel')}/{msg.get('sender')}"
+                return True
             self.deliveries[mid] = {"state": "reserved", "agent": stream_key,
                                     "t": time.time()}
         ok = self._inject(envelope(msg))
@@ -2684,6 +2728,86 @@ class A2AHermes:
                     del self.deliveries[mid]
         return reopen
 
+    # -- holding while the route's chat works ------------------------------
+    def _route_busy(self):
+        """The route's chat is running a turn (pre_llm_call seen, its
+        on_session_end not yet). A turn whose end never came stops counting
+        after BUSY_MAX_S, so mail cannot be held forever."""
+        if self._busy_sid is None:
+            return False
+        if time.time() - self._busy_since > BUSY_MAX_S:
+            self.log("no end heard for the route's turn in "
+                     f"{BUSY_MAX_S / 60:.0f} min; not holding for it any more")
+            self._busy_sid = None
+            return False
+        return True
+
+    def _flush_held(self):
+        """Hand what was held over as ONE text, if the route's chat is idle.
+        False when Hermes refused it: the held ids are forgotten, unacked, so
+        the reconnect that follows has the broker send them again."""
+        with self._lock:
+            if not self._held or self._route_busy():
+                return True
+            if not self.enabled:
+                # Off: not ours to inject. Unacked, so the broker keeps them.
+                for mid, _ in self._held:
+                    self.deliveries.pop(mid, None)
+                self._held.clear()
+                return True
+            part, chars = [], 0
+            while self._held and len(part) < BATCH_MAX:
+                n = len(self._held[0][1])
+                if part and chars + n > BATCH_CHARS:
+                    break
+                part.append(self._held.pop(0))
+                chars += n
+            for mid, _ in part:
+                d = self.deliveries.get(mid)
+                if d is not None and d["state"] == "held":
+                    d["state"], d["t"] = "reserved", time.time()
+            more = len(self._held)
+        self.log(f"handing over {len(part)} held message(s) as one"
+                 + (f"; {more} more after this turn" if more else ""))
+        ok = self._inject(batch_text([e for _, e in part]))
+        with self._lock:
+            for mid, _ in part:
+                d = self.deliveries.get(mid)
+                if d is None or d["state"] != "reserved":
+                    continue
+                if ok:
+                    d["state"], d["t"] = "scheduled", time.time()
+                else:
+                    del self.deliveries[mid]
+            if not ok:
+                # The rest goes back with them: the broker replays them all.
+                for mid, _ in self._held:
+                    self.deliveries.pop(mid, None)
+                self._held.clear()
+                self.state["error"] = (
+                    "the a2a conversation is not open in the Hermes app"
+                    if self._closed_since is not None else
+                    "the gateway refused the injection — is "
+                    "plugins.entries.a2a.allow_gateway_injection true?")
+                return False
+            self.state["delivered"] += len(part)
+            self.state["error"] = ""
+        self._rejections = 0
+        return True
+
+    def on_session_end(self, **kw):
+        """The end of every run (completed or interrupted). The route's turn
+        is over: what was held goes over at the stream's next line, at most a
+        keepalive away. No I/O here: this runs on the turn's own thread."""
+        try:
+            sid = str(kw.get("session_id") or "")
+            if self._busy_sid is not None and (
+                    not self._busy_sid or not sid or sid == self._busy_sid):
+                self._busy_sid = None
+        except Exception as e:
+            self.log(f"on_session_end failed: {e!r}")
+        return None
+
     # -- the hook --------------------------------------------------------------
     def pre_llm_call(self, **kw):
         """Every turn of this profile passes here. In the route chat: mark the
@@ -2712,6 +2836,10 @@ class A2AHermes:
                 self._wake.set()
         elif not self.route or not same_chat(_here(), self.route):
             return None
+        # A turn of the route's chat starts: messages arriving from now on
+        # are held until its on_session_end.
+        self._busy_sid = str(kw.get("session_id") or "")
+        self._busy_since = time.time()
         parts = [kw.get("user_message")]
         for m in kw.get("conversation_history") or ():
             if isinstance(m, dict):
@@ -2805,6 +2933,10 @@ class A2AHermes:
             self.flush_acks(timeout=5)
         except Exception:
             pass
+        # Held, never handed over, never acked: the broker offers them to the
+        # next instance.
+        if self._held:
+            self.log(f"{len(self._held)} held message(s) left on the broker")
         # A reload replaces this instance: its successor takes the hold with a
         # transport of its own, so this one must not stay attached.
         try:
@@ -3103,6 +3235,9 @@ class A2AHermes:
                 "observed": self.state["observed"],
                 "acked": self.state["acked"],
                 "in_flight": counts,
+                # Arrived while the route's chat ran a turn; handed over
+                # together when it ends.
+                "held": len(self._held),
                 "last_delivery": self.state["last"] or None,
                 "last_error": self.state["error"] or None,
                 "gateway": self._gateway(),

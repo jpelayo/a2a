@@ -122,7 +122,7 @@ needs `python3` (3.8 or later, nothing to install) and a terminal. In order:
 
 1. **It finds your harnesses** — Claude Code, OpenCode, Pi, Codex, Hermes,
    Kilo Code, DeepSeek Harness, Antigravity CLI — and
-   shows a checklist of what each one has: *installed 0.5.0 → 0.6.0*, *found,
+   shows a checklist of what each one has: *installed 0.6.0 → 0.7.0*, *found,
    not installed*, *not found*. Installed ones start ticked, so an update is
    just ENTER. The keys are the ones `hermes plugins` uses: ↑↓/j/k move,
    SPACE ticks, ENTER confirms, ESC cancels.
@@ -225,7 +225,10 @@ JetBrains extensions' servers, `kilo run`. a2a receives only in the terminal
 app (`kilo`, whose server runs inside it and ends with it); everywhere else
 the tools work and nothing is delivered, so nothing keeps receiving after you
 close Kilo. A message that arrives while a turn is running waits for the end
-of that turn: Kilo would cut the turn short to run it. The a2a tools work in
+of that turn: Kilo would cut the turn short to run it. If Kilo reloads its
+plugins in the middle of a turn a2a started (it does on a config or sign-in
+change, and the TUI shows "Interrupted"), a2a tells the session once to carry
+on with it. The a2a tools work in
 Kilo's code and debug modes; ask, plan, orchestrator and explore refuse plugin
 tools.
 
@@ -501,6 +504,14 @@ directory with a `package.json` — `registerTool` takes typebox schemas.
 ```
 
 You answer it like a colleague. No human turn, no polling.
+
+Messages that arrive while the agent is working are handed over **together**
+when it stops, as one message headed `[a2a] N messages arrived while you were
+working:` — one turn for the lot, not a turn per message (Pi, Kilo Code,
+OpenCode 1, DeepSeek Harness, and Hermes in a messaging chat). Codex and
+OpenCode 2 put a message into the running turn instead; Hermes's app
+conversations merge what queued; Antigravity's `a2a_inbox` returns everything
+at once.
 
 Two attributes ride on every message and they answer different questions:
 `audience` is everyone who received it and owes an ack; `addressed` is who it
@@ -907,7 +918,7 @@ from the container's tree, so a feature that looks missing is usually a
 container that was never rebuilt:
 
 ```bash
-curl -s https://a2a.example.com/healthz     # {"ok":true,"version":"0.6.0","clients":"0.6.0"}
+curl -s https://a2a.example.com/healthz     # {"ok":true,"version":"0.7.0","clients":"0.7.0"}
 docker compose exec a2a-mcp python3 /app/a2a-mcp.py --version
 ```
 

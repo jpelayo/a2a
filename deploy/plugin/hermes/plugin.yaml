@@ -36,3 +36,4 @@ provides_tools:
   - a2a_channel_status
 provides_hooks:
   - pre_llm_call
+  - on_session_end

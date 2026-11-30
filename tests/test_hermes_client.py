@@ -266,16 +266,28 @@ class Ctx:
         except (TypeError, ValueError):
             return out
 
-    def turn(self, chat, session_id, user_message="", first=False):
-        """A turn in `chat`: what every pre_llm_call hook returns."""
-        return [in_turn(chat, cb, session_id=session_id, task_id="t",
-                        turn_id="u", user_message=user_message,
-                        conversation_history=[], is_first_turn=first,
-                        model="m",
-                        platform=chat.get("platform") or chat.get("source"),
-                        parent_session_id=None,
-                        sender_id=chat.get("user_id"))
-                for cb in self.hooks.get("pre_llm_call", [])]
+    def turn(self, chat, session_id, user_message="", first=False, end=True):
+        """A turn in `chat`: what every pre_llm_call hook returns. With end
+        (the default) the turn also finishes, as Hermes ends every run:
+        on_session_end. end=False leaves it running."""
+        out = [in_turn(chat, cb, session_id=session_id, task_id="t",
+                       turn_id="u", user_message=user_message,
+                       conversation_history=[], is_first_turn=first,
+                       model="m",
+                       platform=chat.get("platform") or chat.get("source"),
+                       parent_session_id=None,
+                       sender_id=chat.get("user_id"))
+               for cb in self.hooks.get("pre_llm_call", [])]
+        if end:
+            self.end_turn(chat, session_id)
+        return out
+
+    def end_turn(self, chat, session_id, interrupted=False):
+        """The end of a run in `chat`: on_session_end, completed or not."""
+        for cb in self.hooks.get("on_session_end", []):
+            in_turn(chat, cb, session_id=session_id, completed=not interrupted,
+                    interrupted=interrupted, model="m",
+                    platform=chat.get("platform") or chat.get("source"))
 
     def ids_injected(self):
         return [m for c, _ in self.injected

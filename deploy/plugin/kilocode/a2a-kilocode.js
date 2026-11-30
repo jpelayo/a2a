@@ -118,6 +118,27 @@ const PROMPT_TIMEOUT_MS =
 // letting the events take over.
 const BRIEF_RETRY_MS = 2_000
 const BRIEF_GIVE_UP_MS = 30_000
+// Messages that arrive while the session works are held, then handed over
+// together when it goes idle: one message, one turn. At most this many, or
+// this many characters, go in one hand-off; the rest wait for the next idle.
+const BATCH_MAX = 20
+const BATCH_CHARS = 24 * 1024
+/** One hand-off from several envelopes. A single message is exactly its
+ *  envelope; two or more get one line saying how many, then each, in arrival
+ *  order. The same shape in every client. */
+function batchText(texts) {
+  if (texts.length === 1) return texts[0]
+  return `[a2a] ${texts.length} messages arrived while you were working:\n\n` +
+    texts.join("\n\n")
+}
+// A turn a2a started that Kilo cut short by reloading this plugin (it
+// disposes every instance on a config or auth change, aborting the running
+// turn): the next instance in the SAME process nudges the session once, if
+// the note is younger than this.
+const RESUME_WINDOW_MS = 60_000
+const RESUME_TEXT =
+  "[a2a] Your last turn was interrupted when Kilo reloaded, before you " +
+  "answered. Carry on with the a2a message(s) above."
 // THIS PROCESS — not this plugin instance. The channel check runs when the CLI
 // starts, and the plugin lives in the CLI's process: plain `kilo` runs its
 // server as a Worker thread inside the TUI process (process.pid is the TUI's).
@@ -344,6 +365,9 @@ async function core(host) {
   // test is a setting that quietly stops working. Builtins only — this file
   // still resolves with no node_modules.
   const fs = await import("node:fs/promises")
+  // Synchronous only for the note stop() leaves for the next instance: Kilo
+  // makes that instance milliseconds after disposing this one.
+  const fsSync = await import("node:fs")
   async function readJSON(path) {
     try {
       return JSON.parse(await fs.readFile(path, "utf8")) || {}
@@ -614,7 +638,117 @@ async function core(host) {
     stopped = true
     halt.abort()
     stream?.abort()
+    // A turn this client started is still open: Kilo is disposing us in the
+    // middle of it, and that aborts it. Noted for the instance that replaces
+    // this one (see resumeInterrupted).
+    noteInterrupted()
     log("info", "a2a plugin unloaded: stream closed")
+  }
+
+  // --- a turn cut short by a reload -----------------------------------------
+  // Kilo disposes every plugin instance on a config or auth change and makes
+  // new ones in the same process. A turn running at that moment ends
+  // "Aborted" — the TUI shows "Interrupted" — and if a2a started it, the
+  // message it was answering is already acked: nothing would ever bring it
+  // back, and the session sits idle with a question nobody answers.
+  //
+  // So: the turn this client started is remembered until its session goes
+  // idle. Still open at stop() means it was cut short; the note goes to disk
+  // (synchronously: the replacement starts milliseconds later) and the next
+  // instance in this process nudges the session once. An Esc by the human
+  // ends at idle in the same instance, so a turn they stopped stays stopped.
+  const INTERRUPTED = `${DATA_DIR}/a2a-interrupted.json`
+  let openTurn = null           // {session, ids, at}
+  let lastResume = null         // {at, session, messages}, for the doctor
+
+  function noteInterrupted() {
+    if (!openTurn) return
+    try {
+      let all = {}
+      try {
+        all = JSON.parse(fsSync.readFileSync(INTERRUPTED, "utf8"))
+      } catch {}
+      if (!all || typeof all !== "object" || Array.isArray(all)) all = {}
+      all[key] = { ...openTurn, at: Date.now(), proc: PROC }
+      fsSync.mkdirSync(DATA_DIR, { recursive: true })
+      const tmp = `${INTERRUPTED}.${process.pid}.${Date.now()}`
+      fsSync.writeFileSync(tmp, JSON.stringify(all) + "\n")
+      fsSync.renameSync(tmp, INTERRUPTED)
+      log("info", `the a2a turn in ${openTurn.session} was cut short by the ` +
+                  "unload: noted for the next instance")
+    } catch (e) {
+      log("error", `could not note the interrupted turn: ${e}`)
+    }
+  }
+
+  /** This agent's note, taken off the file (read once, then gone). */
+  async function takeInterrupted() {
+    let all
+    try {
+      all = JSON.parse(await fs.readFile(INTERRUPTED, "utf8"))
+    } catch {
+      return null
+    }
+    if (!all || typeof all !== "object" || Array.isArray(all) || !all[key]) {
+      return null
+    }
+    const rec = all[key]
+    delete all[key]
+    try {
+      if (Object.keys(all).length) {
+        const tmp = `${INTERRUPTED}.${process.pid}.${Date.now()}`
+        await fs.writeFile(tmp, JSON.stringify(all) + "\n")
+        await fs.rename(tmp, INTERRUPTED)
+      } else {
+        await fs.unlink(INTERRUPTED)
+      }
+    } catch (e) {
+      log("error", `could not clear the interrupted-turn note: ${e}`)
+    }
+    return rec
+  }
+
+  // Asked once per instance, from whichever comes first: the boot poll or a
+  // session event. Not before registration: an unregistered client has
+  // nothing to resume and must not speak in the session.
+  let resumeChecked = false
+  async function resumeOnce() {
+    if (resumeChecked || !registered || collision || !ENABLED || stopped ||
+        !RECEIVES) return
+    resumeChecked = true
+    await resumeInterrupted()
+  }
+
+  /** At start: carry on a turn the previous instance of THIS process was
+   *  cut off in. Once, only within RESUME_WINDOW_MS, only into a root session
+   *  of this project, and never into a session that is busy again. */
+  async function resumeInterrupted() {
+    const rec = await takeInterrupted()
+    if (!rec) return
+    const age = Date.now() - (Number(rec.at) || 0)
+    if (!sameProcess(rec.proc) || age > RESUME_WINDOW_MS ||
+        typeof rec.session !== "string") {
+      log("info", "an old interrupted-turn note (another process, or " +
+                  `${Math.round(age / 1000)}s ago): dropped, no nudge`)
+      return
+    }
+    if (children.has(rec.session) || !(await isOurRoot(rec.session))) {
+      log("info", `interrupted turn in ${rec.session}: not a root session ` +
+                  "of this project, no nudge")
+      return
+    }
+    const ids = Array.isArray(rec.ids) ? rec.ids : []
+    if (await say(RESUME_TEXT, {}, rec.session) === false) {
+      log("info", `interrupted turn in ${rec.session}: the session is busy ` +
+                  "again, no nudge")
+      return
+    }
+    // The nudge is a turn of ours too: cut short again, it is noted again.
+    openTurn = { session: rec.session, ids, at: Date.now() }
+    lastResume = { at: new Date().toISOString(), session: rec.session,
+                   messages: ids.length }
+    log("info", `resumed the a2a turn Kilo's reload cut short in ` +
+                `${rec.session} (${ids.length} message(s))`)
   }
 
   // --- broker calls --------------------------------------------------------
@@ -1015,23 +1149,43 @@ async function core(host) {
       // the server accepting it. What must never happen again is the queue
       // waiting on a model to finish thinking.
       await brief(target)
-      while (queue.length) {
+      if (queue.length) {
+        // Everything waiting goes over as ONE message, up to the cap: handed
+        // over one by one, each was a turn of its own, the first starting a
+        // turn and the rest held until it ended, so a burst was answered one
+        // turn at a time and the last one long after it came.
+        const part = []
+        let chars = 0
+        for (const item of queue) {
+          if (part.length >= BATCH_MAX) break
+          if (part.length && chars + item.text.length > BATCH_CHARS) break
+          part.push(item)
+          chars += item.text.length
+        }
         // Taken off the queue only once the session has it. A message shifted
         // first and then refused was gone from the queue while its id stayed
         // in `seen`, so the broker's replay was skipped as "already injected"
         // and nothing showed it until the plugin reloaded.
-        const item = queue[0]
-        if (await say(item.text, {}, target) === false) {
+        if (await say(batchText(part.map((i) => i.text)), {}, target) === false) {
           // Busy: left at the front, untouched and unacked. The idle event
           // at the end of the turn drains it.
           log("info", `holding ${queue.length} message(s) for ${target}`)
-          break
+        } else {
+          queue.splice(0, part.length)
+          retryMs = RECONNECT_MS
+          const ids = part.map((i) => i.id).filter(Boolean)
+          log("info", `injected ${part.length === 1
+            ? part[0].id || "(status)"
+            : `${part.length} messages as one`} into ${target}` +
+            (queue.length ? `; ${queue.length} more at the next idle` : ""))
+          // Received means received: the session has taken it.
+          for (const id of ids) toAck.add(id)
+          // A turn of ours is running until this session goes idle. Cut
+          // short by a reload in the meantime, it is resumed (stop()).
+          if (ids.length) openTurn = { session: target, ids, at: Date.now() }
         }
-        queue.shift()
-        retryMs = RECONNECT_MS
-        log("info", `injected ${item.id || "(status)"} into ${target}`)
-        // Received means received: the session has taken it.
-        if (item.id) toAck.add(item.id)
+        // The rest, if any, waits for this turn's idle: handed over now it
+        // would cut the turn that just started short.
       }
     } catch (e) {
       failed = true
@@ -1067,14 +1221,17 @@ async function core(host) {
    *  is idempotent. */
   async function flushAcks() {
     if (!toAck.size) return
+    // Taken out before the call, so two flushes at once do not send the same
+    // ids twice; put back if the call fails.
     const ids = [...toAck]
+    ids.forEach((id) => toAck.delete(id))
     try {
       await api("POST", "/ack", { ids })
     } catch (e) {
+      ids.forEach((id) => toAck.add(id))
       log("error", `ack of ${ids.length} message(s) failed: ${e}; will retry`)
       return
     }
-    ids.forEach((id) => toAck.delete(id))
     log("info", `acked ${ids.length} message(s)`)
   }
 
@@ -1247,6 +1404,9 @@ async function core(host) {
             }
             // The startup brief says the hello itself — once per process.
             await brief(sn.id)
+            // A turn of ours that the previous instance was disposed in the
+            // middle of: carried on before anything new goes in.
+            await resumeOnce()
             // Anything that arrived while there was nowhere to put it. push()
             // calls drain() and drain() gives up when no session exists, so
             // without this the backlog waits for the next event — and at boot
@@ -1552,6 +1712,10 @@ async function core(host) {
           delivered_this_session: pumpState.delivered,
           last_delivery: pumpState.last,
           last_error: pumpState.lastError,
+          // Arrived while the session was busy; handed over together at idle.
+          held: queue.length,
+          // The last turn carried on after Kilo's reload cut it short.
+          last_resume: lastResume,
         },
         // Local only, deliberately: /pending MARKS MESSAGES READ, so a status
         // call that counted the inbox would consume it. Use my_pending to read.
@@ -1633,14 +1797,19 @@ async function core(host) {
     // and since the brief starts a turn, the turn produced more of them. That
     // was the loop. Waking on idle is enough: there is nothing to inject into
     // a session that is mid-turn anyway.
-    const wakes = type === "session.idle" ||
+    const idle = type === "session.idle" ||
+                 (type === "session.status" && p.status?.type === "idle")
+    // The turn a2a started there has ended normally (or the human stopped
+    // it): nothing to resume if this instance is disposed from here on.
+    if (idle && openTurn && openTurn.session === id) openTurn = null
+    const wakes = idle ||
                   type === "session.created" ||
-                  type === "session.updated" ||
-                  (type === "session.status" && p.status?.type === "idle")
+                  type === "session.updated"
     if (wakes) {
       // Brief first: a session with no traffic still needs to know it is an
-      // a2a agent, and that it can catch up with my_pending.
-      void brief().then(drain)
+      // a2a agent, and that it can catch up with my_pending. Then a turn the
+      // previous instance was cut off in, before anything new.
+      void brief().then(resumeOnce).then(drain)
     }
   }
 

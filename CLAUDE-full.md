@@ -1306,6 +1306,76 @@ broker — any chat can make the model call this tool. A healthy install
 comes out of `fix=true` exactly as it went in; every client's test asserts
 that.
 
+## A burst is one turn (0.7.0)
+
+Messages that arrive while the agent is busy are held in the client, unacked,
+and handed over as ONE message when it goes idle. A single message is its plain
+envelope; two or more start `[a2a] N messages arrived while you were
+working:` and follow in arrival order. At most 20 messages or 24 KB go in one
+hand-off, and the rest go at the next idle. Held mail is unacked, so a quit or
+reload leaves it on the broker, which replays it. Each client's doctor has
+`push.held`. Plan: `plans/delivery-robustness.md`.
+
+Why each host needed it, read from its source or docs:
+- **Pi:** `followUpMode` defaults to `"one-at-a-time"` (docs/settings.md), so
+  each queued follow-up is a turn.
+  - Busy is `ctx.isIdle()` (the ctx is kept from events), else
+    `agent_start` → `agent_settled`.
+  - Held messages go over on `agent_settled`, Pi's final idle; a 5 s timer
+    catches a missed settle.
+- **Kilo, and OpenCode 1 (V1 host):**
+  - The client already held while `session.status` said busy, since Kilo
+    supersedes a running turn.
+  - But `drain()` handed the queue over one message per idle. Now the queue
+    goes over as one.
+  - OpenCode 1's V1 host gained the same `busy`. An SDK without
+    `session.status` throws, and held() reads that as "not busy".
+- **dsh:**
+  - `followup` queues a turn, and a turn claims ONE queued follow-up
+    (agent-loop `inbox.ts` `claim`: next-turn 0..1).
+  - Busy is a live agent with `status === "running"` (`agent.ts`: idle and
+    maintenance read idle); `agent/status` idle drains.
+  - `drain()` used to shift a message off the queue BEFORE handing it over. A
+    refusal lost it from the queue while it stayed in `seen`. Now it shifts
+    after the handover, with `retryLater()` as in Kilo.
+- **Hermes:**
+  - App/TUI conversations already merge: `_enqueue_prompt`
+    (`tui_gateway/session_auto_continue.py`) joins queued text "losslessly".
+  - A messaging gateway admits each injection as its own FIFO turn
+    (`gateway/run_plugin_injection.py`).
+  - So the plugin holds between the route chat's `pre_llm_call` (a turn
+    starts) and its `on_session_end` (every run ends, completed or
+    interrupted; `post_llm_call` is successful turns only).
+  - The pump flushes on the stream's next line, at most a keepalive away.
+    Held ids are in `deliveries` as `"held"`.
+  - A refused batch drops them from `deliveries` and reopens the stream.
+  - `BUSY_MAX_S` (15 min) ends a hold whose end never came.
+  - `on_session_end` is in plugin.yaml.
+- **No change:**
+  - **Codex:** `turn/start` steers into a running turn.
+  - **OpenCode 2:** `delivery: "steer"`, "as a human typing mid-turn".
+  - **Antigravity:** `a2a_inbox` returns all.
+  - **Claude Code:** waits on a live check of how it queues channel
+    notifications while busy.
+
+**Kilo also resumes a turn its own reload killed.**
+- **Why:**
+  - Kilo disposes every plugin instance on a config or auth change, seen with
+    `auth.json` written in the same second as `disposing all instances`, and
+    makes new ones in the same process.
+  - The running turn ends `Aborted` ("Interrupted").
+  - If a2a started it, its message was already acked, so the session sat
+    idle.
+- **How:**
+  - The open a2a turn (session, ids) is noted on `stop()`, synchronously, in
+    `DATA_DIR/a2a-interrupted.json`, keyed by agent.
+  - The next instance in the SAME process (`sameProcess`), within 60 s, sends
+    one nudge into that root session; then the note is deleted.
+  - An idle event (a normal end, or the human's Esc) clears the open turn
+    first, so no note is written.
+- **Doctor:** `push.last_resume`.
+- **OpenCode:** not ported; its log has not shown this.
+
 ## What the broker keeps of a client: the doctor's last finding, nothing else
 
 The status call ends with `POST /me/state` (registered agents only, as

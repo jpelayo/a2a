@@ -88,6 +88,13 @@ def main() -> int:
          ("DSH_HOME",), "process.env.DSH_HOME"),
         ("a bundle with no peer ranges passes the compatibility check",
          ("Object.hasOwn(fields, 'peerDependencies')",), ""),
+        # Batching (0.7.0): a turn claims ONE queued follow-up, so a burst
+        # handed over one by one was a turn per message; the client holds
+        # while the agent's status is "running" and hands it over as one.
+        ("a turn claims one queued follow-up (next-turn 0..1)",
+         ("this.mutate('next-turn', 0, 1",), "batchText("),
+        ("an agent's status is idle or running",
+         ("? 'idle' : 'running'",), 'live?.status === "running"'),
     ):
         where = found(src, needles)
         check(f"dsh: {label}", bool(where), f"no .ts file holds {needles}")
