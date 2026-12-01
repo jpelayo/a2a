@@ -34,7 +34,9 @@ broadcasts and shared markdown files, and it never runs an agent.
   that already had one approved.
 - **A per-project switch**, `<project>/.a2a.json`, one key per harness
   (`enabled_codex`, …). Off by default everywhere except Claude Code, where a
-  missing key is written as `true`. `enable_a2a_here` flips it live.
+  missing key is written as `true` by a session launched with a2a's channel
+  (read from the parent `claude`'s flags); without it, nothing is written or
+  streamed. `enable_a2a_here` flips it live.
 - **One doctor**, `a2a_channel_status`, with the same checks in every client.
 
 ## Layout

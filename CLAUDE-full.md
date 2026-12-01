@@ -1065,10 +1065,25 @@ four details are load-bearing:
   (`enabled_claudecode`, at `A2A_AGENT_DIR`), with ONE difference: there a
   missing key means ON, and a start that finds it missing WRITES it as true
   (merged; never over a file that is not JSON; nothing written with no broker
-  url or token). The user's rule: Claude Code runs the client only where the
-  plugin is enabled and the session launched with channels, which is the
-  opt-in the other harnesses lack, and a written key is a switch anyone can
-  see and turn off. False: no stream, greeting, checks or collision notice,
+  url or token). The user's rule: launching with a2a's channel is the opt-in
+  the other harnesses lack, and a written key is a switch anyone can see and
+  turn off. **Correction (2026-12-01):** Claude Code starts `a2a-channel` in
+  EVERY session where the plugin is enabled, channels or not, so the old rule
+  wrote `.a2a.json` into every folder a plain `claude` opened — and, worse,
+  streamed and acked messages whose pushes Claude Code "drops silently" (the
+  channels reference): lost. Claude Code tells the server nothing about
+  registration, so the server reads its parent's command line (at most two
+  ancestors up, to the first `claude`; argv only, `/proc` or `ps`): on =
+  `--channels` or `--dangerously-load-development-channels` naming
+  `plugin:a2a@…`, without `-p`/`--print`; off = any other `claude`; unknown
+  = none found. Only "on" writes the missing key (or lets a propose_me turn
+  it on); "off" also starts no pump, so messages stay on the broker, and
+  push_host fails for the user with the relaunch command; "unknown" runs as
+  before but writes nothing. `enable_a2a_here` still writes — the human's
+  answer — and says when this session cannot receive. A `--channels` that
+  the managed allowlist blocks still reads as on (the managed-settings file
+  is not read). Tests run the server under `tests/fakeclaude/claude`, a
+  stand-in parent carrying the flags. False: no stream, greeting, checks or collision notice,
   `initialize` carries a one-line note instead of the brief (and makes no
   broker request), and `enable_a2a_here` — on the `a2a-channel` server —
   turns it on live, handing the brief over in its reply if the session never

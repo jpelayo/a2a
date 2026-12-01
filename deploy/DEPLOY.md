@@ -243,8 +243,10 @@ mkdir -p ~/.claude/skills/a2a && \
 piped into `tar` — which only works where tar is libarchive (macOS), not with
 GNU tar. Use the tar.gz.
 
-a2a is on in every project where Claude Code runs it: the first session in a
-folder writes `"enabled_claudecode": true` into `<project>/.a2a.json`. Set it
+a2a is on in every project where Claude Code is launched with its channel: the
+first such session in a folder writes `"enabled_claudecode": true` into
+`<project>/.a2a.json` (a session without the channel writes nothing and reads
+no stream, so its messages wait on the broker). Set it
 to `false` (or say "turn a2a off here") to silence one project; "enable a2a
 here" turns it back on, with no restart.
 
@@ -841,7 +843,9 @@ machine:
   Harness and Hermes's messaging chats — not one turn per message;
 - Kilo Code carries on an a2a turn that its own plugin reload cut short;
 - Claude Code reads a per-project switch, `enabled_claudecode` in
-  `<project>/.a2a.json`.
+  `<project>/.a2a.json`, and writes it only in a session launched with its
+  channel; a session without the channel reads no stream, so nothing is
+  acked into a session that cannot show it.
 
 **Upgrading to 0.6.0** adds two tables on start, `station_links` and
 `agent_client_state`; nothing existing is altered and there is nothing to run.

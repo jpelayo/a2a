@@ -3,10 +3,14 @@
 
     python3 tests/test_claudecode_switch.py
 
-Unlike the other clients, a missing key means ON: Claude Code runs this client
-only where the user enabled the plugin and launched with channels, which is
-the opt-in. So a start that finds the key missing WRITES it as true (merged,
-the other keys kept), and false turns a2a off for that project only:
+Unlike the other clients, a missing key means ON: launching with a2a's
+channel is the opt-in. Claude Code starts this server in every session where
+the plugin is enabled, channels or not, so the server reads how its `claude`
+was launched: a start WITH the channel that finds the key missing WRITES it as
+true (merged, the other keys kept); a plain `claude`, -p, or another channel
+writes nothing and reads no stream (a push there would be dropped by Claude
+Code, then acked — lost); a launch it cannot read writes nothing and runs as
+before. False turns a2a off for that project only:
 
   off       no stream, no greeting, no checks, no brief at the handshake —
             not one request to the broker while the session sits there
@@ -40,8 +44,11 @@ from test_project_gate import FakeBroker  # noqa: E402
 
 CHANNEL = (HERE.parent / "deploy" / "plugin" / "a2a" / "server"
            / "a2a-channel.py")
+FAKE_CLAUDE = HERE / "fakeclaude" / "claude"
 KEY = "enabled_claudecode"
 AGENT = "sw-agent"
+ON = ["--channels", "plugin:a2a@skills-dir"]       # launched with the channel
+PLAIN: list[str] = []                               # a plain `claude`
 
 fails: list[str] = []
 TMP: list[Path] = []
@@ -57,7 +64,10 @@ class Client:
     """The real client as a process, with its stdout read on a thread."""
 
     def __init__(self, fb: FakeBroker | None, contents=None, raw=None,
-                 token="t", readonly=False):
+                 token="t", readonly=False, launch=None):
+        """launch: None runs the server straight from this test (no
+        `claude` above it: unknown); a list runs it under the stand-in
+        `claude` with those flags."""
         self.proj = Path(tempfile.mkdtemp(prefix="a2a-ccsw-")).resolve()
         TMP.append(self.proj)
         self.file = self.proj / ".a2a.json"
@@ -77,8 +87,11 @@ class Client:
                    PYTHONDONTWRITEBYTECODE="1")
         env.pop("A2A_CLIENT_VERSION", None)
         env.pop("A2A_CATCHUP", None)
+        cmd = [sys.executable, "-B", str(CHANNEL)]
+        if launch is not None:
+            cmd = [sys.executable, "-B", str(FAKE_CLAUDE), *launch, "--", *cmd]
         self.p = subprocess.Popen(
-            [sys.executable, "-B", str(CHANNEL)], env=env, text=True,
+            cmd, env=env, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=1)
         self.out: queue.Queue = queue.Queue()
@@ -169,7 +182,7 @@ def msg(i: str) -> dict:
 def main() -> int:
     # --- 1. no file: written as true, and a2a runs ---------------------------
     fb = FakeBroker()
-    c = Client(fb)
+    c = Client(fb, launch=ON)
     check("1. no file: created as {enabled_claudecode: true}",
           c.wait(lambda: c.file.exists())
           and json.loads(c.file.read_text()) == {KEY: True},
@@ -193,7 +206,7 @@ def main() -> int:
     # --- 2. other keys are kept -----------------------------------------------
     fb = FakeBroker()
     other = {"enabled_codex": False, "read_on_init": True, "catchup": 3}
-    c = Client(fb, contents=other)
+    c = Client(fb, contents=other, launch=ON)
     check("2. a file with other keys keeps them, and gains the key",
           c.wait(lambda: json.loads(c.file.read_text()).get(KEY) is True)
           and json.loads(c.file.read_text()) == dict(other, **{KEY: True}),
@@ -305,7 +318,7 @@ def main() -> int:
 
     # --- 8. signing up turns it on --------------------------------------------
     fb = FakeBroker()
-    c = Client(fb, contents={KEY: False})
+    c = Client(fb, contents={KEY: False}, launch=ON)
     ok, out = c.tool("propose_me", {"note": "test"})
     check("8. off, then a propose_me the broker takes: on, and says so",
           ok and out.get("enabled") is True
@@ -326,8 +339,8 @@ def main() -> int:
 
     # --- 9. fix=true is not a switch ------------------------------------------
     fb = FakeBroker()
-    c = Client(fb)
-    c.wait(lambda: fb.streams >= 1)
+    c = Client(fb, launch=ON)
+    c.wait(lambda: fb.streams >= 1 and c.file.exists())
     before = c.file.read_bytes()
     c.doctor(fix=True)
     check("9. fix=true on a healthy client: the file and the switch unchanged",
@@ -355,12 +368,109 @@ def main() -> int:
     fb.close()
     if os.geteuid() != 0:          # root writes anywhere
         fb = FakeBroker()
-        c = Client(fb, readonly=True)
+        c = Client(fb, readonly=True, launch=ON)
         check("10. a folder that cannot be written: on, and the doctor says "
               "so", c.wait(lambda: fb.streams >= 1) and not c.file.exists()
               and "could not write" in (c.switch().get("detail") or ""))
         c.close()
         fb.close()
+
+    # --- 11. launched with the channel, or not ------------------------------
+    def push_host(c):
+        return next((x for x in c.doctor().get("checks") or []
+                     if x.get("check") == "push_host"), {})
+
+    for label, flags in (
+            ("--channels plugin:a2a@skills-dir", ON),
+            ("--dangerously-load-development-channels=plugin:a2a@skills-dir",
+             ["--dangerously-load-development-channels=plugin:a2a@skills-dir"]),
+            ("--channels plugin:other@x,plugin:a2a@skills-dir",
+             ["--channels", "plugin:other@x,plugin:a2a@skills-dir"])):
+        fb = FakeBroker()
+        c = Client(fb, launch=flags)
+        check(f"11. {label}: the key is written and the stream opens",
+              c.wait(lambda: c.file.exists() and fb.streams >= 1)
+              and json.loads(c.file.read_text()) == {KEY: True},
+              f"streams={fb.streams} exists={c.file.exists()}")
+        ph = push_host(c)
+        check(f"11. {label}: push_host is ok and says how it was started",
+              ph.get("ok") is True and "plugin:a2a@" in (ph.get("detail")
+                                                          or ""), str(ph))
+        c.close()
+        fb.close()
+
+    for label, flags, why in (
+            ("a plain claude", PLAIN, "without --channels"),
+            ("-p with the channel", ON + ["-p"], "-p/--print"),
+            ("another server's channel", ["--channels", "server:a2a-channel"],
+             "not a2a's")):
+        fb = FakeBroker()
+        fb.live.put(msg("w1"))
+        c = Client(fb, launch=flags)
+        c._drain(2.5)
+        check(f"11. {label}: no file is written", not c.file.exists(),
+              c.file.read_text() if c.file.exists() else "")
+        check(f"11. {label}: no stream, nothing pushed, nothing acked",
+              fb.streams == 0 and "w1" not in fb.acked
+              and not any("channel online" in n for n in c.notes()),
+              f"streams={fb.streams} acked={fb.acked}")
+        doc = c.doctor()
+        ph = next(x for x in doc["checks"] if x["check"] == "push_host")
+        st = next(x for x in doc["checks"] if x["check"] == "stream")
+        check(f"11. {label}: push_host fails for the user, says why and "
+              "how to relaunch",
+              ph["ok"] is False and ph["who"] == "user" and why in ph["do"]
+              and "claude --channels plugin:a2a@skills-dir" in ph["do"]
+              and st["ok"] is None, str(ph))
+        check(f"11. {label}: the status reports the launch as off",
+              (doc.get("push") or {}).get("launch", {}).get("state") == "off",
+              str(doc.get("push")))
+        check(f"11. {label}: the brief says it cannot receive here",
+              "nothing is pushed into it" in (c.init.get("instructions")
+                                              or ""))
+        c.doctor(fix=True)
+        c._drain(0.5)
+        check(f"11. {label}: fix=true does not start a stream",
+              fb.streams == 0, str(fb.streams))
+        c.close()
+        fb.close()
+
+    fb = FakeBroker()
+    c = Client(fb)                     # no claude above it: unknown
+    check("11. unknown launch: runs as before (the stream opens) …",
+          c.wait(lambda: fb.streams >= 1), str(fb.streams))
+    check("11. … but writes nothing, and the switch says why",
+          not c.file.exists()
+          and "not written" in (c.switch().get("detail") or ""),
+          str(c.switch()))
+    c.close()
+    fb.close()
+
+    fb = FakeBroker()
+    c = Client(fb, contents={KEY: True}, launch=PLAIN)
+    c._drain(2.0)
+    check("11. key already true, plain claude: file untouched, no stream",
+          json.loads(c.file.read_text()) == {KEY: True} and fb.streams == 0,
+          f"streams={fb.streams}")
+    c.close()
+    fb.close()
+
+    fb = FakeBroker()
+    c = Client(fb, contents={KEY: False}, launch=PLAIN)
+    ok, out = c.tool("propose_me", {"note": "test"})
+    check("11. plain claude: a propose_me the broker takes leaves the file "
+          "off, and says why",
+          ok and json.loads(c.file.read_text()) == {KEY: False}
+          and "still off" in (out.get("a2a") or ""), str(out)[:300])
+    ok, out = c.tool("enable_a2a_here", {"enabled": True})
+    c._drain(1.0)
+    check("11. plain claude: enable_a2a_here (the human's answer) writes, "
+          "and says this session cannot receive",
+          ok and json.loads(c.file.read_text()) == {KEY: True}
+          and "cannot receive" in (out.get("next_step") or "")
+          and fb.streams == 0, str(out)[:300])
+    c.close()
+    fb.close()
 
     for d in TMP:
         shutil.rmtree(d, ignore_errors=True)

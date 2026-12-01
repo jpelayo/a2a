@@ -42,8 +42,10 @@ Env (set by the plugin's .mcp.json):
   A2A_HELLO      "0" to suppress the online event
 
 The project switch is <A2A_AGENT_DIR>/.a2a.json, `enabled_claudecode`. On by
-default: a start that finds it missing writes it as true, and false turns a2a
-off for that project only (enable_a2a_here switches it either way, live).
+default: a start launched with a2a's channel that finds it missing writes it
+as true (a start without the channel writes nothing and does not stream), and
+false turns a2a off for that project only (enable_a2a_here switches it either
+way, live).
 """
 import json
 from datetime import datetime, timezone
@@ -172,11 +174,12 @@ CATCHUP = (int(_setting("catchup", "A2A_CATCHUP", 10) or 0)
 
 # --- the project switch ----------------------------------------------------
 # <project>/.a2a.json, `enabled_claudecode`, beside the other harnesses' keys.
-# ON BY DEFAULT here, unlike the other clients: they load in every session with
-# no opt-in of their own, while this one runs only where the user already
-# enabled the plugin and launched with channels. A missing key is therefore
-# written as true, at any start that finds it missing, so the switch is always
-# there to turn off. False turns a2a off for this project only: no stream, no
+# ON BY DEFAULT here, unlike the other clients, because launching with a2a's
+# channel is the opt-in. This server itself starts in EVERY session where the
+# plugin is enabled, channels or not, so a missing key is written as true only
+# by a start that was launched with the channel (_launch, below), and then the
+# switch is there to turn off; a plain `claude` writes nothing and pushes
+# nothing. False turns a2a off for this project only: no stream, no
 # greeting, no checks, no brief. Read at start (main), never at import: a test
 # that imports this file must not write into its cwd.
 ENABLE_KEY = "enabled_claudecode"
@@ -239,13 +242,131 @@ def _load_switch() -> None:
                         f"{json.dumps(data[ENABLE_KEY])}, not true or false; "
                         "a2a is on")
     elif ENABLE_KEY not in data:
-        err = _write_switch(True)
-        if err:
-            _switch_note = err + "; a2a is on"
+        if _launch["state"] != "on":
+            # This process starts in EVERY session where the plugin is
+            # enabled, channels or not, so a missing key is the user's opt-in
+            # only when they launched with channels: anything else writes
+            # nothing, and the project keeps no trace of a plain `claude`.
+            _switch_note = (f"{ENABLE_KEY} not written: this session was "
+                            f"started without a2a's channel "
+                            f"({_launch['detail']})")
         else:
-            _log(f"wrote {ENABLE_KEY}: true into {PROJECT_FILE}")
+            err = _write_switch(True)
+            if err:
+                _switch_note = err + "; a2a is on"
+            else:
+                _log(f"wrote {ENABLE_KEY}: true into {PROJECT_FILE}")
     if _switch_note:
         _log(_switch_note)
+
+
+# --- was this session started with channels? ---------------------------------
+# Claude Code starts this server in every session where the plugin is enabled,
+# with channels or without, and tells it nothing: a push into a session that
+# did not register the channel is "dropped silently", with no error (the
+# channels reference). Read the flags instead, from the one process that
+# started us — its command line only, never its environment, never any other
+# process. The parent is `claude`, or a launcher between us (python's own on
+# macOS), so at most CLAUDE_DEPTH ancestors are read: further up is somebody
+# else's shell or session, which says nothing about this one.
+#   on       --channels / --dangerously-load-development-channels naming
+#            plugin:a2a@…, and not -p/--print (which ignores the flag)
+#   off      a `claude` without that
+#   unknown  no `claude` found (another OS, a wrapper): run as before, but
+#            write nothing
+# A `--channels` that managed settings do not allow still reads as on: telling
+# that apart would mean reading the managed-settings file, which this does not.
+CHANNEL_FLAGS = ("--channels", "--dangerously-load-development-channels")
+CLAUDE_DEPTH = 2
+RELAUNCH = "claude --channels plugin:a2a@skills-dir"
+_launch = {"state": "unknown", "detail": "not checked yet"}
+
+
+def _proc(pid: int) -> tuple[int, list[str]] | None:
+    """(parent pid, argv) of one process, or None."""
+    try:
+        if Path(f"/proc/{pid}/cmdline").exists():
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes() \
+                .decode("utf-8", "replace").split("\0")
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+            return ppid, [a for a in argv if a]
+        import subprocess
+        out = subprocess.run(
+            ["ps", "-ww", "-o", "ppid=", "-o", "args=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=3).stdout.strip()
+        if not out:
+            return None
+        ppid, _, args = out.partition(" ")
+        return int(ppid), args.split()
+    except Exception:
+        return None
+
+
+def _is_claude(argv: list[str]) -> bool:
+    for a in argv[:3]:
+        base = a.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if (base in ("claude", "claude.exe") or "claude-code" in a
+                or "/claude/versions/" in a.replace("\\", "/")):
+            return True
+    return False
+
+
+def _channel_flags(argv: list[str]) -> tuple[str, str]:
+    """(state, detail) from one `claude` command line."""
+    args = argv[:argv.index("--")] if "--" in argv else argv
+    named: list[str] = []
+    for i, a in enumerate(args):
+        flag, eq, val = a.partition("=")
+        if flag not in CHANNEL_FLAGS:
+            continue
+        vals = [val] if eq else []
+        if not eq:
+            for v in args[i + 1:]:
+                if v.startswith("-"):
+                    break
+                vals.append(v)
+        for v in vals:
+            named += [x for x in v.split(",") if x]
+    ours = [n for n in named if n.startswith("plugin:a2a@")]
+    if "-p" in args or "--print" in args:
+        return "off", ("started with -p/--print, which ignores channel "
+                       "flags")
+    if ours:
+        return "on", f"started with {ours[0]}"
+    if named:
+        return "off", ("started with channels, but not a2a's: "
+                       + ", ".join(named) + " (a plugin channel is named "
+                       "plugin:a2a@<marketplace>, never server:…)")
+    return "off", "started without --channels"
+
+
+def _detect_launch() -> dict:
+    pid = os.getppid()
+    for _ in range(CLAUDE_DEPTH):
+        if pid <= 1:
+            break
+        got = _proc(pid)
+        if not got:
+            break
+        ppid, argv = got
+        if _is_claude(argv):
+            state, detail = _channel_flags(argv)
+            return {"state": state, "detail": detail}
+        pid = ppid
+    return {"state": "unknown",
+            "detail": "could not find the claude process that started this "
+                      "server"}
+
+
+def _launch_note() -> str:
+    """What the session must know when its channel is not there, or ''."""
+    if _launch["state"] != "off":
+        return ""
+    return (f"This session was {_launch['detail']}, so nothing is pushed "
+            f"into it: messages wait on the broker, and the a2a tools still "
+            f"work. To receive, the human relaunches with `{RELAUNCH}` (or "
+            f"--dangerously-load-development-channels plugin:a2a@skills-dir).")
 
 
 OFF_BRIEF = (
@@ -281,6 +402,12 @@ def _enable_a2a_here(on: bool) -> tuple[bool, str]:
         NAME = _resolve_name()
         out["instructions"] = _instructions(NAME)
         _briefed = True
+    if on and _launch_note():
+        # The human's answer is written, but this session cannot receive.
+        out["next_step"] = (
+            "Tell the human a2a is on for this project, but this session "
+            f"cannot receive: it was {_launch['detail']}. Messages wait on "
+            f"the broker; relaunch with `{RELAUNCH}` to receive them.")
     return True, json.dumps(out, ensure_ascii=False, indent=2)
 
 
@@ -928,7 +1055,7 @@ def _repair() -> list[dict]:
     when its own check is failing."""
     fixed = []
     with _pump_lock:
-        if URL and not _pump_alive():
+        if URL and not _pump_alive() and _launch["state"] != "off":
             # _pump_guard already restarts a crashed pump; a thread that is
             # gone altogether is started again, once — never a second one.
             threading.Thread(target=_pump_guard, daemon=True,
@@ -1016,12 +1143,22 @@ def _checks(me: dict, registered: bool, alive: bool, quiet, stale) -> list:
     if not on:
         c += [_check(k, None, detail="skipped: a2a is off in this project")
               for k in ("push_host", "stream")]
+    elif _launch["state"] == "off":
+        c.append(_check("push_host", False, "user",
+                        f"this session was {_launch['detail']}, so Claude "
+                        f"Code shows no pushes and none are read: messages "
+                        f"wait on the broker. Tell the human to relaunch with "
+                        f"`{RELAUNCH}` (or --dangerously-load-development-"
+                        f"channels plugin:a2a@skills-dir)",
+                        detail=_launch["detail"]))
     elif not alive:
         c.append(_check("push_host", False, "auto",
                         "the receiving thread is not running; restart the "
                         "session — messages are safe on the broker meanwhile "
                         "(fix=true starts it again)"))
-    elif _state["delivered"] == 0 and _state["greeted"]:
+    elif (_launch["state"] == "unknown" and _state["delivered"] == 0
+          and _state["greeted"]):
+        # Only a guess, so only where the launch could not be read.
         c.append(_check("push_host", False, "user",
                         "nothing has been pushed into this session yet. If "
                         "that seems wrong, Claude Code only renders pushes "
@@ -1032,9 +1169,12 @@ def _checks(me: dict, registered: bool, alive: bool, quiet, stale) -> list:
                         "settings allowlist a2a — without either the broker "
                         "delivers and nothing is shown"))
     else:
-        c.append(_check("push_host", True))
+        c.append(_check("push_host", True, detail=_launch["detail"]))
     if not on:
         pass                     # both skipped above, in their order
+    elif _launch["state"] == "off":
+        c.append(_check("stream", None,
+                        detail="skipped: started without a2a's channel"))
     elif not alive:
         c.append(_check("stream", None,
                         detail="skipped: no receiving thread"))
@@ -1126,7 +1266,9 @@ def _handle(msg: dict) -> None:
                     "tools": {},
                 },
                 "serverInfo": {"name": "a2a", "version": "1.4.0"},
-                "instructions": _instructions(NAME) if on else OFF_BRIEF,
+                "instructions": ("\n\n".join(
+                    x for x in (_instructions(NAME), _launch_note()) if x)
+                    if on else OFF_BRIEF),
             },
         })
         _log(f"initialized (name={NAME}, key={KEY}, url={URL}"
@@ -1300,6 +1442,9 @@ def _handle(msg: dict) -> None:
                     # the thread that receives pushes even exist? A dead pump
                     # with a stale "connected" looked like a quiet day.
                     "pump_thread_alive": alive,
+                    # How this session was launched: "on", "off" (no
+                    # a2a channel, so nothing is read) or "unknown".
+                    "launch": dict(_launch),
                 },
                 # Local only, deliberately: /pending MARKS MESSAGES READ, so a
                 # status call that counted the inbox would consume it.
@@ -1315,7 +1460,20 @@ def _handle(msg: dict) -> None:
             ok, body = _propose(args.get("note", ""),
                                 (args.get("station") or "").strip(),
                                 (args.get("name") or "").strip())
-            if ok and not _enabled.is_set():
+            if ok and not _enabled.is_set() and _launch["state"] != "on":
+                # Not the human's answer, so the same rule as a missing key:
+                # the file is written only by a session with the channel.
+                try:
+                    out = json.loads(body)
+                except ValueError:
+                    out = {"result": body}
+                out["a2a"] = (f"still off in this project ({ENABLE_KEY} "
+                              f"left as it is): this session was "
+                              f"{_launch['detail']}. The human turns it on "
+                              f"with enable_a2a_here, or by relaunching with "
+                              f"`{RELAUNCH}` and signing up there")
+                body = json.dumps(out, ensure_ascii=False, indent=2)
+            elif ok and not _enabled.is_set():
                 # Signing up turns it on, through the same code as the tool,
                 # so the agent receives the moment its name is approved.
                 sw_ok, sw = _enable_a2a_here(True)
@@ -1614,8 +1772,18 @@ def main() -> None:
         _log("no A2A_URL: reinstall the plugin with your broker's installer "
              "(curl -fsSL <broker>/install | python3), which writes it into "
              ".mcp.json")
+    if URL and TOKEN:
+        _launch.update(_detect_launch())
+        _log(f"launch: channels {_launch['state']} ({_launch['detail']})")
     _load_switch()
-    threading.Thread(target=_pump_guard, daemon=True, name="a2a-pump").start()
+    if _launch["state"] == "off":
+        # Nothing reads the stream: a push here would be dropped by Claude
+        # Code and then acked by us — lost. Unread, it waits on the broker for
+        # a session that has the channel.
+        _log("no stream: this session cannot show pushes")
+    else:
+        threading.Thread(target=_pump_guard, daemon=True,
+                         name="a2a-pump").start()
     for line in sys.stdin:        # exits when Claude Code closes the pipe
         line = line.strip()
         if not line:

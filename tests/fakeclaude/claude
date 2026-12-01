@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""A stand-in `claude` for the tests: the real channel server as its child.
+
+    python3 -B tests/fakeclaude/claude [claude flags…] -- <server command…>
+
+The channel server tells a session launched with a2a's channel from one
+launched without it by reading its parent's command line — so a test that
+wants either has to give the server a parent whose command line says so. This
+is that parent: a process whose name is `claude`, carrying the flags it was
+given, that runs the server with its own stdin/stdout (the stdio pipe the
+test talks over) and exits with it. Nothing here is faked inside the server.
+"""
+import subprocess
+import sys
+
+args = sys.argv[1:]
+child = args[args.index("--") + 1:] if "--" in args else []
+if not child:
+    sys.exit("usage: claude [flags…] -- <command…>")
+try:
+    sys.exit(subprocess.call(child))
+except KeyboardInterrupt:
+    sys.exit(130)
