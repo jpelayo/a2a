@@ -25,7 +25,8 @@ share/python-wheels/
 .installed.cfg
 *.egg
 CLAUDE.md
-
+CLAUDE-full.md
+AGENTS.md
 
 MANIFEST
 
