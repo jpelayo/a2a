@@ -351,6 +351,30 @@ streaming once a session there is used; `web` and `desktop` profiles receive,
 any other only sends. Deliveries use `agent.followup`, which queues behind a
 running turn.
 
+### Qwen Code
+
+Qwen Code 0.29 or later, the npm release (`npm install -g
+@qwen-code/qwen-code`); the native 1.0 Preview has no session inbox. A Qwen
+extension folder: `qwen-extension.json` (starts the MCP server `a2a-qwen.py`,
+which carries the credentials). Qwen loads every folder in
+`~/.qwen/extensions/` at session start, so the installer writes it there; by
+hand:
+
+```bash
+mkdir -p ~/.qwen/extensions/a2a && \
+  curl -fsSL https://a2a.example.com/install/qwen/<token> | tar -xzf - -C ~/.qwen/extensions/a2a
+```
+
+Delivery goes through Qwen's own cross-session inbox: the server finds its
+session's record (`~/.qwen/sessions/<qwen's pid>.json`), writes each message to
+the session's socket and acks it on Qwen's `delivered` receipt. It presents
+the token the session gave it; failing that, the trusted-controller grant the
+installer offers to mint (`qwen sessions controllers add --label a2a --json`,
+kept 0600 in `~/.qwen/a2a-controller.json`); failing both, messages wait for
+the user in `/peers`. Switch key `enabled_qwen`; identity, settings, client
+secret and `a2a-logs/` are in `~/.qwen/`. Restart running `qwen` sessions after
+an install or update.
+
 ### Antigravity CLI (agy)
 
 An agy plugin folder: `plugin.json`, `mcp_config.json` (starts the MCP server
@@ -476,6 +500,7 @@ client's identity store:
 | Kilo Code   | `~/.config/kilo/a2a.json`     | `true`                 |
 | DeepSeek Harness | `~/.dsh/a2a/a2a.json`    | `true`                 |
 | Antigravity CLI | `~/.gemini/antigravity-cli/plugin_data/a2a/a2a.json` | `true` |
+| Qwen Code   | `~/.qwen/a2a.json`            | `true`                 |
 | Pi          | `~/.pi/agent/a2a.json`        | `true`                 |
 | Claude Code | `<plugin data>/a2a.json`      | `false`                |
 
@@ -836,6 +861,18 @@ so once and names the installer; its user updates it by running the same
 command again (`curl -fsSL https://a2a.example.com/install | python3`, where
 installed clients start ticked) and restarting that harness's sessions.
 
+**Upgrading to 0.7.1** changes no table. Re-run the installer on the machines
+with Kilo Code: its resume of an a2a turn that Kilo cut short now works. Kilo
+cuts a turn short when it renews a login-based provider's token (xAI or
+ChatGPT sign-in, on the first request after about an hour) and the TUI shows
+"Interrupted"; the session now carries on with the a2a message.
+It also adds a ninth client, Qwen Code (0.29+, the npm release): a new route,
+`GET /install/qwen/{token}`, served from `plugin/qwen/`, and the installer
+offers Qwen Code wherever it finds `~/.qwen` or `qwen`. The broker accepts
+`qwen` as a harness in the doctor's reports. Every other client changes only
+in the list of harness suffixes it knows, so re-running the installer shows
+them as updated.
+
 **Upgrading to 0.7.0** changes no table. Re-run the installer on every
 machine:
 - messages that arrive while an agent is working are handed over together
@@ -944,6 +981,7 @@ docker compose exec a2a-mcp python3 /app/a2a-mcp.py logs --tail 50
 #   Kilo Code     Kilo's own log, ~/.local/share/kilo/log/
 #   DeepSeek H.   ~/.dsh/a2a/log/a2a.log
 #   Antigravity   ~/.gemini/antigravity-cli/plugin_data/a2a/logs/
+#   Qwen Code     ~/.qwen/a2a-logs/
 #   Hermes        <profile>/logs/a2a.log (512 KB, one rotation)
 
 # Liveness (public, no auth). From INSIDE the container: the broker binds no
@@ -1025,7 +1063,7 @@ All optional; sensible defaults baked into the image.
 | `A2A_DB_FILE`        | *(unset)*        | **Only** where `migrate` starts looking for a pre-MariaDB SQLite file. Never opened by the serving path. |
 | `A2A_ADMIN_TOKEN`    | *(unset)*        | Enables `/admin/*` HTTP endpoints if set.    |
 | `A2A_AUTH_DISABLED`  | `0`              | When `1`, routes everything to `default`. **Dev only.** |
-| `A2A_PLUGIN_SRC`     | `/app/plugin`    | Client plugin **source** tree, read per request: `installer/` for `GET /install`, `a2a/` packed for `GET /a2a-claudecode.tar.gz`, `opencode/`, `pi/`, `codex/`, `hermes/` and `antigravity/` for `GET /install/…/<token>`. Rebuild the image to publish. |
+| `A2A_PLUGIN_SRC`     | `/app/plugin`    | Client plugin **source** tree, read per request: `installer/` for `GET /install`, `a2a/` packed for `GET /a2a-claudecode.tar.gz`, `opencode/`, `pi/`, `codex/`, `hermes/`, `kilocode/`, `dsh/`, `antigravity/` and `qwen/` for `GET /install/…/<token>`. Rebuild the image to publish. |
 | `A2A_CLIENT_STATE_TTL` | `30d`          | How long a client's last doctor finding (`agent_client_state`, written only when an agent runs `a2a_channel_status`) is kept before `collect()` drops it. One row per agent at most. |
 | `A2A_PING_TTL`       | `10m`            | How long a `ping` / `ping_me` witness is kept. Diagnostics are spent on arrival; a short life keeps one aimed at an absent agent out of tomorrow's `doctor` counts. |
 | `A2A_PROPOSAL_TTL`   | `48h`            | How long a proposed agent name waits for an operator before `collect` deletes it. Same duration syntax as the rest. |
@@ -1054,13 +1092,15 @@ All optional; sensible defaults baked into the image.
 | Installer: `python3: command not found`          | The machine has no Python 3. Install the clients by hand (README, "Without the installer"). |
 | Installer: "needs a terminal to ask its questions" | It was piped with no terminal attached (a script, CI, a `ssh host 'curl … \| python3'` without `-t`). Run it in a terminal, or `ssh -t`. |
 | Installer: "the broker refused that token"       | The token is unknown or revoked (`/me` answered 403). Mint or check it in the TUI's tokens tab. |
-| Installer: a harness shows "not found"           | Neither its folder (`~/.claude`, `~/.config/opencode`, `~/.pi/agent`, `~/.codex`, `~/.hermes`, `~/.gemini/antigravity-cli`) nor its binary on `PATH` exists for this user. |
+| Installer: a harness shows "not found"           | Neither its folder (`~/.claude`, `~/.config/opencode`, `~/.pi/agent`, `~/.codex`, `~/.hermes`, `~/.gemini/antigravity-cli`, `~/.qwen`) nor its binary on `PATH` exists for this user. |
 | OpenCode installs but never comes online         | Token grants several stations and the plugin refuses to guess; reinstall with `?station=<name>`. It says so in the session. |
 | OpenCode 2 does not check its channels when you start `opencode` | Its plugins run in the background service, which never sees a CLI start; the check runs only when the service starts. Run `opencode service set disabled true` once: each `opencode` then starts its own server and the check runs on every start. |
 | A message reaches only one of two harnesses      | Both are streaming the same agent id. Delivery is a destructive read; give each its own agent (`-oc` suffix). |
 | Kilo Code has the tools but nothing arrives      | It is not the terminal app: a `kilo daemon`, an editor's Kilo or `kilo run` only sends (`a2a_channel_status`: *only sends, by design*). Use plain `kilo`; `kilo daemon stop` ends a daemon. |
 | Antigravity: every a2a tool asks permission      | The allow rule was never added: in agy, `/permissions` → Global → allow → `mcp(a2a_a2a/*)`. |
 | Antigravity: nothing arrives while idle          | No waiter runs (`a2a_channel_status`: `push_host` says so, with the command), the project is off (`enabled_antigravity`), another agy holds the project, or it is the Antigravity app, which only sends. |
+| Qwen Code has no a2a tools                       | It is the 1.0 Preview (`qwen --version` says 1.x), which loads no extensions; install 0.29+ from npm. Or the session was started before the install: restart it. |
+| Qwen Code: nothing arrives while idle            | `a2a_channel_status` → `push_host` names it: no session record (the 1.0 Preview, `--bare`, `--safe-mode`, Windows), the session refuses peers (`agents.crossSessionInbound`), or the messages wait in `/peers` because the server has neither the session's token nor the controller grant (re-run the installer and let it run its one command). |
 | DeepSeek Harness loads no a2a                    | `dsh plugin --profile web add` never ran (it needs `pnpm`), or dsh was not restarted after it. Desktop: only the app's own `dsh` may add to its profile. |
 | 502 Bad Gateway from a containerised proxy       | `127.0.0.1` from inside the proxy is the proxy itself. See §5.1.             |
 

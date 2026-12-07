@@ -320,7 +320,7 @@ async function core(host) {
   // (a2a-claudecode → a2a) and adds this harness's: a2a-opencode. A trailing
   // -N after our own suffix counts on (a2a-opencode → a2a-opencode-2).
   const VARIANT_RE = new RegExp("^(.+?)-(claudecode|antigravity|opencode|" +
-    "claude|codex|hermes|kilo|dsh|pi)(?:-(\\d+))?$")
+    "claude|codex|hermes|kilo|qwen|dsh|pi)(?:-(\\d+))?$")
   function variant(id) {
     const m = String(id || "").match(VARIANT_RE)
     const stem = m ? m[1] : id

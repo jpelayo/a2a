@@ -136,6 +136,14 @@ function batchText(texts) {
 // turn): the next instance in the SAME process nudges the session once, if
 // the note is younger than this.
 const RESUME_WINDOW_MS = 60_000
+// Kilo's dispose aborts the turn and THEN unloads this plugin, and in between
+// it sends session.error and session.idle for the dead turn (its log,
+// 2026-12-06: error 28.013, idle 28.013, unload 28.014). An idle that comes
+// this soon after an error on our open turn therefore does not end it at
+// once: the turn is kept this long, so an unload in the meantime still finds
+// it open and notes it. A human Esc (error, idle, no unload) is cleared when
+// the window ends.
+const ABORT_GRACE_MS = 2_000
 const RESUME_TEXT =
   "[a2a] Your last turn was interrupted when Kilo reloaded, before you " +
   "answered. Carry on with the a2a message(s) above."
@@ -319,7 +327,7 @@ async function core(host) {
   // (a2a-claudecode → a2a) and adds this harness's. A trailing -N after our
   // own suffix counts on (a2a-kilo → a2a-kilo-2).
   const VARIANT_RE = new RegExp("^(.+?)-(claudecode|antigravity|opencode|" +
-    "claude|codex|hermes|kilo|dsh|pi)(?:-(\\d+))?$")
+    "claude|codex|hermes|kilo|qwen|dsh|pi)(?:-(\\d+))?$")
   function variant(id) {
     const m = String(id || "").match(VARIANT_RE)
     const stem = m ? m[1] : id
@@ -638,6 +646,8 @@ async function core(host) {
     stopped = true
     halt.abort()
     stream?.abort()
+    clearTimeout(abortGrace)
+    abortGrace = null
     // A turn this client started is still open: Kilo is disposing us in the
     // middle of it, and that aborts it. Noted for the instance that replaces
     // this one (see resumeInterrupted).
@@ -658,7 +668,8 @@ async function core(host) {
   // instance in this process nudges the session once. An Esc by the human
   // ends at idle in the same instance, so a turn they stopped stays stopped.
   const INTERRUPTED = `${DATA_DIR}/a2a-interrupted.json`
-  let openTurn = null           // {session, ids, at}
+  let openTurn = null           // {session, ids, at, erroredAt?}
+  let abortGrace = null         // timer that ends openTurn after error+idle
   let lastResume = null         // {at, session, messages}, for the doctor
 
   function noteInterrupted() {
@@ -1799,9 +1810,34 @@ async function core(host) {
     // a session that is mid-turn anyway.
     const idle = type === "session.idle" ||
                  (type === "session.status" && p.status?.type === "idle")
+    // An error on the turn a2a started: either the human's Esc or Kilo's
+    // dispose aborting it. The idle that follows cannot tell which, so it is
+    // judged by whether the unload comes (ABORT_GRACE_MS).
+    if (type === "session.error" && openTurn && openTurn.session === id) {
+      openTurn.erroredAt = Date.now()
+      log("info", `the a2a turn in ${id} ended with ` +
+                  `${p.error?.name || "an error"}`)
+    }
     // The turn a2a started there has ended normally (or the human stopped
     // it): nothing to resume if this instance is disposed from here on.
-    if (idle && openTurn && openTurn.session === id) openTurn = null
+    if (idle && openTurn && openTurn.session === id) {
+      if (openTurn.erroredAt &&
+          Date.now() - openTurn.erroredAt <= ABORT_GRACE_MS) {
+        if (!abortGrace) {
+          const turn = openTurn
+          log("info", `kept the a2a turn in ${id} for ` +
+                      `${ABORT_GRACE_MS / 1000}s, in case Kilo is reloading`)
+          abortGrace = setTimeout(() => {
+            abortGrace = null
+            // Only this turn: a drain in the meantime may have opened another.
+            if (!stopped && openTurn === turn) openTurn = null
+          }, ABORT_GRACE_MS)
+          abortGrace.unref?.()
+        }
+      } else {
+        openTurn = null
+      }
+    }
     const wakes = idle ||
                   type === "session.created" ||
                   type === "session.updated"

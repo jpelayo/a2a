@@ -42,6 +42,8 @@ CODEX = PLUGIN / "codex" / "a2a-codex.py"
 HERMES = PLUGIN / "hermes" / "__init__.py"
 # Antigravity: its OWN client (a copy of Codex's, never an import).
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
+# Qwen Code: its OWN client (a copy of Codex's, never an import).
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 # Tools one harness needs because of how it receives, with the reason.
 # a2a_inbox: agy cannot be pushed into, so the model takes what the waiter
 # woke it for through this tool (see the client's docstring).
@@ -173,6 +175,15 @@ def status_shapes(me: dict | None = None) -> dict:
     for k in ("PLUGIN_DATA", "PWD"):
         os.environ.pop(k, None)
 
+    # Qwen Code: its home (registry, store, log) under a temp dir.
+    os.environ["QWEN_HOME"] = tempfile.mkdtemp(prefix="a2a-parity-qwen-")
+    spec = importlib.util.spec_from_file_location("parity_qwen", QWEN)
+    qx = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qx)
+    qx.api = cx.api
+    out["qwen"] = _json.loads(qx._status({}))
+    os.environ.pop("QWEN_HOME", None)
+
     # Hermes: the real plugin, register()ed against the smallest context it
     # accepts. Its home (and so its log) goes to a temp dir, never ~/.hermes.
     os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="a2a-parity-hermes-")
@@ -280,6 +291,7 @@ FIX_DECLARED = {
     "dsh": (DSH, 'args: { fix: { type: ["boolean", "null"] } }'),
     "pi": (PI, "fix: Type.Optional(Type.Boolean("),
     "antigravity": (AGY, '{"fix": {"type": "boolean"}}, [], _status'),
+    "qwen": (QWEN, '{"fix": {"type": "boolean"}}, [], _status'),
 }
 # Where each client declares propose_me's optional `name` — the name to ask
 # for (test_propose_station and test_hermes_client run it).
@@ -300,6 +312,8 @@ NAME_DECLARED = {
                "station?: string })"),
     "antigravity": (AGY, '{"name": OPT_STR, "note": OPT_STR, '
                          '"station": OPT_STR}, [], _propose_me'),
+    "qwen": (QWEN, '{"name": OPT_STR, "note": OPT_STR, "station": OPT_STR}, '
+                   '[], _propose_me'),
 }
 
 
@@ -361,6 +375,10 @@ def main() -> int:
           and HARNESS_ONLY["antigravity"] <= ax,
           f"only in antigravity: {sorted(ax - cx)}; "
           f"missing: {sorted(cx - ax)}")
+    qx = codex_tools(QWEN)
+    check("and Qwen Code's own client exposes exactly Codex's vocabulary",
+          qx == cx, f"only in qwen: {sorted(qx - cx)}; "
+                    f"missing: {sorted(cx - qx)}")
 
     # --- and neither may drift from the broker without a stated reason -----
     missing = (broker - oc) - ONLY_BROKER
@@ -376,7 +394,7 @@ def main() -> int:
         check(f"no client offers {forbidden}",
               forbidden not in oc and forbidden not in pi
               and forbidden not in cx and forbidden not in hx
-              and forbidden not in ax)
+              and forbidden not in ax and forbidden not in qx)
 
     # --- and they must hit the same REST paths for the same capability -----
     def paths(src: str) -> set[str]:
@@ -403,9 +421,9 @@ def main() -> int:
           "unchecked", not broken, str(broken))
     shapes = {k: v for k, v in shapes.items() if "__error__" not in v}
     send_only = shapes.pop("kilocode-send-only", None)
-    check("all eight clients were checked", sorted(shapes) == sorted(
+    check("all nine clients were checked", sorted(shapes) == sorted(
         ["claude", "codex", "hermes", "opencode", "pi", "kilocode", "dsh",
-         "antigravity"]),
+         "antigravity", "qwen"]),
         str(sorted(shapes)))
 
     # --- an identity collision: the agent acts, not the operator -----------
@@ -416,7 +434,7 @@ def main() -> int:
     # operator's.
     suffix = {"claude": "claude", "codex": "codex", "hermes": "hermes",
               "opencode": "opencode", "pi": "pi", "kilocode": "kilo",
-              "dsh": "dsh", "antigravity": "antigravity"}
+              "dsh": "dsh", "antigravity": "antigravity", "qwen": "qwen"}
     hit = status_shapes(ME_COLLIDES)
     hit.pop("kilocode-send-only", None)
     old = status_shapes(dict(ME_OK, refused="older than the broker",
@@ -528,7 +546,7 @@ def main() -> int:
                         ("kilocode", KILOCODE), ("dsh", DSH),
                         ("pi", PLUGIN / "pi" / "index.ts"),
                         ("codex", CODEX), ("hermes", HERMES),
-                        ("antigravity", AGY)):
+                        ("antigravity", AGY), ("qwen", QWEN)):
         body = path.read_text()
         check(f"{label}: its brief does not tell the agent to wait",
               "stop and wait" not in body, "'stop and wait' is back")

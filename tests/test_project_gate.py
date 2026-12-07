@@ -55,6 +55,7 @@ OPENCODE = PLUGIN / "opencode" / "a2a-opencode.js"
 PI = PLUGIN / "pi" / "index.ts"
 CODEX = PLUGIN / "codex" / "a2a-codex.py"
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 
 fails: list[str] = []
 
@@ -623,6 +624,65 @@ def run_agy(contents, follow=()) -> dict:
     }
 
 
+def run_qwen(contents, follow=(), record=True) -> dict:
+    """The real Qwen client as qwen runs it: a process in the project, its
+    QWEN_HOME of its own (kept out of the real ~/.qwen) holding — unless
+    `record` is False — this test's session record, named after this
+    process's pid, since the client's parent is what it looks for. The
+    record's inbox is never reached: the gate is about the switch."""
+    fb = FakeBroker()
+    proj = _project(contents)
+    qhome = proj.parent / (proj.name + "-qwen")
+    if record:
+        (qhome / "sessions").mkdir(parents=True)
+        (qhome / "sessions" / f"{os.getpid()}.json").write_text(json.dumps({
+            "schemaVersion": 1, "pid": os.getpid(), "sessionId": "s-gate",
+            "name": "gate-00", "kind": "tui",
+            "ipcPath": str(qhome / "nobody.sock"), "ipcToken": "0" * 64}))
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("A2A_", "QWEN_"))}
+    env.update(A2A_URL=fb.url, A2A_TOKEN="t", QWEN_HOME=str(qhome))
+    proc = subprocess.Popen([sys.executable, "-B", "-I", str(QWEN)],
+                            cwd=str(proj), env=env, text=True,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+
+    def say(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    say({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    say({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    say({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    time.sleep(1.5)
+    before = list(fb.calls)
+    for i, (name, args) in enumerate(follow):
+        say({"jsonrpc": "2.0", "id": 10 + i, "method": "tools/call",
+             "params": {"name": name, "arguments": args}})
+        time.sleep(1.5)
+    after = fb.calls[len(before):]
+    proc.stdin.close()
+    out, err = proc.communicate(timeout=30)
+    fb.close()
+    replies = {r.get("id"): r.get("result") or {}
+               for r in (json.loads(l) for l in out.splitlines() if l.strip())}
+    try:
+        file = json.loads((proj / ".a2a.json").read_text())
+    except Exception:
+        file = None
+    return {
+        "before": before, "after": after, "stderr": err,
+        "clients": [c for p, c in fb.clients],
+        "instructions": (replies.get(1) or {}).get("instructions"),
+        "tools": [t["name"] for t in (replies.get(2) or {}).get("tools", [])],
+        "results": [json.loads(((replies.get(10 + i) or {}).get("content")
+                                or [{}])[0].get("text") or "null")
+                    for i in range(len(follow))],
+        "file": file,
+        "pycache": any(p.name == "__pycache__" for p in QWEN.parent.rglob("*")),
+    }
+
+
 def codex_off_stops_the_stream() -> dict:
     """Drive the real pump in-process: on, deliver; OFF, and a line arriving
     after that must be neither injected nor acked; on again, and the broker's
@@ -963,6 +1023,57 @@ def main() -> int:
           and sw["mailbox_after"], f'{sw["file"]} {sw["after"]}')
     check("antigravity: and nothing was written into the plugin folder",
           not sw["pycache"])
+
+    # --- Qwen Code: the real client, as qwen runs it ------------------------
+    for label, contents in (("no .a2a.json at all", None),
+                            ('{"enabled_qwen": "true"} — a STRING',
+                             {"enabled_qwen": "true"}),
+                            ("ONLY the other clients' keys",
+                             {"enabled_codex": True, "enabled_opencode": True}),
+                            ('{"enabled": true} — the bare key',
+                             {"enabled": True})):
+        got = run_qwen(contents)
+        check(f"qwen: {label} → NOTHING reaches the broker",
+              got["before"] == [], str(got["before"]))
+        check(f"qwen: {label} → no brief, but every tool is listed",
+              not got["instructions"] and "enable_a2a_here" in got["tools"],
+              str(got["tools"]))
+    off = run_qwen(None, follow=[("a2a_channel_status", {})])
+    st = off["results"][0] or {}
+    check("qwen: asked what is wrong in a project that is off, it says THAT "
+          "first and leaves the decision to the user",
+          "a2a is off" in (st.get("next_step") or "")
+          and "enable_a2a_here" in (st.get("next_step") or ""),
+          str(st.get("next_step")))
+    check("qwen: and, off, it opened no socket of its own",
+          (st.get("push") or {}).get("own_inbox") is None,
+          str(st.get("push")))
+    on = run_qwen({"enabled_qwen": True},
+                  follow=[("enable_a2a_here", {"enabled": False}),
+                          ("a2a_channel_status", {})])
+    check('qwen: {"enabled_qwen": true} connects and streams, briefed',
+          "/me" in on["before"] and "/stream" in on["before"]
+          and "ADDRESSING IS AN ARGUMENT" in (on["instructions"] or ""),
+          str(on["before"]))
+    check("qwen: every request naming its agent carries ONE client key",
+          on["clients"] and len(set(on["clients"])) == 1
+          and on["clients"][0].startswith("a2a_ck_"), str(on["clients"]))
+    check("qwen: turning it OFF closes its own socket",
+          ((on["results"][1] or {}).get("push") or {}).get("own_inbox")
+          is None, str(on["results"][1]))
+    sw = run_qwen({"catchup": 42, "enabled_pi": True},
+                  follow=[("enable_a2a_here", {"enabled": True})])
+    check("qwen: the switch MERGES and connects this session with no restart",
+          sw["file"] == {"catchup": 42, "enabled_pi": True,
+                         "enabled_qwen": True}
+          and sw["before"] == [] and "/stream" in sw["after"],
+          f'{sw["file"]} {sw["after"]}')
+    alone = run_qwen({"enabled_qwen": True}, record=False)
+    check("qwen: on, but with no session record of its own (no inbox to "
+          "deliver into), it never claims the stream",
+          "/stream" not in alone["before"], str(alone["before"]))
+    check("qwen: and nothing was written into the extension folder",
+          not sw["pycache"] and not alone["pycache"])
 
     # --- Pi: source, because typebox is not installed here --------------------
     pi = PI.read_text()

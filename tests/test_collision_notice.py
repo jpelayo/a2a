@@ -13,7 +13,7 @@ agent — the stem plus this harness's suffix — and do NOT name the id (that
 is a transfer). Whatever read_on_init says: nothing can be read as an agent
 the broker refuses.
 
-Here: OpenCode (the real plugin under node), Claude Code, Codex and
+Here: OpenCode (the real plugin under node), Claude Code, Codex, Qwen and
 Antigravity (the real modules, network stubbed). Kilo, dsh and Pi are in
 their own client tests, Hermes in test_hermes_client.py, and what
 propose_me then asks for in test_propose_station.py. No broker, no harness.
@@ -33,6 +33,7 @@ OPENCODE = PLUGIN / "opencode" / "a2a-opencode.js"
 CLAUDE = PLUGIN / "a2a" / "server" / "a2a-channel.py"
 CODEX = PLUGIN / "codex" / "a2a-codex.py"
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 
 fails: list[str] = []
 
@@ -230,6 +231,32 @@ def main() -> int:
     check("antigravity: without one, the read-on-init note is as before",
           "read_channel" in note and NOTICE not in note, note)
     shutil.rmtree(tmp, ignore_errors=True)
+    for k in ("PLUGIN_DATA", "PWD"):
+        os.environ.pop(k, None)
+
+    # --- Qwen Code: catch_up, the start frame ------------------------------
+    os.environ["QWEN_HOME"] = tempfile.mkdtemp(prefix="a2a-coll-qwen-")
+    qx = load(QWEN, "coll_qwen")
+    sent = []
+    qx.say = lambda text: (sent.append(text), True)[1]
+    paths.clear()
+    me["v"] = ME_COLLIDES
+    qx.api = cx.api
+    qx.READ_ON_INIT, qx.CATCHUP = True, 10
+    qx.catch_up()
+    check("qwen: on a collision the session gets one notice frame, offering "
+          "team-qwen, instead of the catch-up",
+          len(sent) == 1 and NOTICE in sent[0] and '"team-qwen"' in sent[0]
+          and "read_channel" not in sent[0], str(sent))
+    check("qwen: and lists no channels", "/channels" not in paths,
+          str(paths))
+    sent.clear()
+    me["v"] = ME_OK
+    qx.catch_up()
+    check("qwen: without one, the catch-up is as before",
+          len(sent) == 1 and "read_channel" in sent[0]
+          and NOTICE not in sent[0], str(sent))
+    shutil.rmtree(os.environ.pop("QWEN_HOME"), ignore_errors=True)
 
     print()
     for f in fails:

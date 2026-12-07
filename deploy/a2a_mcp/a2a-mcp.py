@@ -138,7 +138,12 @@ from starlette.routing import Mount, Route
 # Hermes's gateway chats), instead of a turn per message; Kilo carries on a
 # turn its own reload cut short; Claude Code has a per-project switch. Every
 # install has to update to get them.
-VERSION = "0.7.0"
+# 0.7.1: no schema change. Kilo's resume of an a2a turn its reload cut short
+# now works: Kilo sends error and idle for the aborted turn before it unloads
+# the plugin, and 0.7.0 took that idle for a normal end. The usual trigger is
+# Kilo renewing a login-based provider's token (xAI, ChatGPT), which disposes
+# every instance mid-turn.
+VERSION = "0.7.1"
 
 # Storage is MariaDB (A2A_DB_HOST and friends, defined with the pool below).
 # A2A_DB_FILE survives as one thing only: where `migrate` starts looking for a
@@ -222,7 +227,11 @@ DSH_DIR = PLUGIN_SRC / "dsh"
 # server a2a-antigravity.py (credentials baked into its seam) and its Stop
 # hook a2a-stop.py.
 ANTIGRAVITY_DIR = PLUGIN_SRC / "antigravity"
-# The installer: GET /install, public. One interactive program for all eight
+# Qwen Code: GET /install/qwen/<token>. A Qwen extension folder —
+# qwen-extension.json and the MCP server a2a-qwen.py (credentials baked into
+# its seam) — that Qwen loads from ~/.qwen/extensions/a2a by itself.
+QWEN_DIR = PLUGIN_SRC / "qwen"
+# The installer: GET /install, public. One interactive program for all nine
 # clients, served with the broker's url and version baked and NO token — the
 # token is typed into it, so it never sits in a URL or a shell history.
 INSTALLER_PY = PLUGIN_SRC / "installer" / "a2a-install.py"
@@ -2892,7 +2901,7 @@ class ClientStateRegistry:
     of it rides on a message, a stream line or /me. Sync, like the others."""
 
     HARNESSES = ("claude", "codex", "opencode", "pi", "hermes", "kilocode",
-                 "dsh", "antigravity")
+                 "dsh", "antigravity", "qwen")
     ROUTES = ("project", "app", "tui", "chat")
     SETTINGS = ("own", "copied")
     KEYS = ("harness", "version", "switch", "route", "receives", "settings",
@@ -6808,6 +6817,55 @@ def build_app() -> Starlette:
             },
         )
 
+    async def qwen_install(request: Request):
+        """The Qwen Code client: a Qwen extension folder, tar.gz —
+        qwen-extension.json (its version stamped) and the MCP server
+        a2a-qwen.py with the credentials baked into its `A2A_BAKED = {}` seam
+        (as Codex's: the file opens with a module docstring). The installer
+        unpacks it straight into ~/.qwen/extensions/a2a, where Qwen loads it
+        at startup with no command.
+        Unknown, revoked and not-installed all answer the same 404."""
+        missing = JSONResponse(
+            {"error": "no installer available"}, status_code=404
+        )
+        token = request.path_params["token"]
+        client = QWEN_DIR / "a2a-qwen.py"
+        manifest_file = QWEN_DIR / "qwen-extension.json"
+        if not client.is_file() or not manifest_file.is_file() \
+                or not await _db(lambda: TOKENS.resolve(token)):
+            return missing
+        base = PUBLIC_URL or f"{request.url.scheme}://{request.url.netloc}"
+        baked = json.dumps({
+            "url": base,
+            "token": token,
+            "station": request.query_params.get("station") or "",
+            "agent": request.query_params.get("agent") or "",
+            "version": VERSION,
+        })
+        src = _bake_seam(client.read_bytes(), baked)
+        if src is None:
+            return JSONResponse(
+                {"error": "installer source is missing its A2A_BAKED seam"},
+                status_code=500,
+            )
+        manifest = json.loads(manifest_file.read_text())
+        manifest["version"] = VERSION
+        body = await _db(lambda: _archive_dir(
+            QWEN_DIR, "tar.gz",
+            rewrite={
+                "qwen-extension.json":
+                    (json.dumps(manifest, indent=2) + "\n").encode(),
+                "a2a-qwen.py": src,
+            },
+        ))
+        return Response(
+            body, media_type="application/gzip",
+            headers={
+                "Content-Disposition": 'attachment; filename="a2a-qwen.tar.gz"',
+                "Cache-Control": "no-store, must-revalidate",
+            },
+        )
+
     async def stream_route(request: Request) -> StreamingResponse:
         """Stream the caller's messages: pending first, then live.
 
@@ -7854,6 +7912,7 @@ def build_app() -> Starlette:
     routes.append(Route("/install/dsh/{token}", dsh_install, methods=["GET"]))
     routes.append(Route("/install/antigravity/{token}", antigravity_install,
                         methods=["GET"]))
+    routes.append(Route("/install/qwen/{token}", qwen_install, methods=["GET"]))
     routes.append(Route("/install/{token}", opencode_install, methods=["GET"]))
     routes.append(Route("/stream", stream_route, methods=["GET"]))
 

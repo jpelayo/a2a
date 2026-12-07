@@ -146,7 +146,7 @@ def main() -> int:
         check(f"refused: {label}", word in why, why)
     # Every client the broker serves can report — the newest included — and
     # a send-only process reports receives=false.
-    for harness in ("kilocode", "dsh", "antigravity"):
+    for harness in ("kilocode", "dsh", "antigravity", "qwen"):
         try:
             CS.validate(dict(GOOD, harness=harness, route="project",
                              receives=False))

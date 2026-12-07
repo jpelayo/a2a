@@ -181,6 +181,8 @@ def main() -> int:
                    "_version_checked", "self._check_version()"),
         "antigravity": (PLUGIN / "antigravity" / "a2a-antigravity.py", "log(",
                         "_version_checked", "\n    check_version()"),
+        "qwen": (PLUGIN / "qwen" / "a2a-qwen.py", "log(",
+                 "_version_checked", "\n    check_version()"),
     }
     for name, (path, free_path, once, called) in clients.items():
         src = path.read_text()

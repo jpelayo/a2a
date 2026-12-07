@@ -46,8 +46,8 @@ an operator, and only DMs use it (see "Station links").
 - `deploy/` root — `Dockerfile`, `docker-compose.yml`, `.dockerignore`. The build context
   is `deploy/`.
 - `plugin/a2a/`, `plugin/opencode/`, `plugin/pi/`, `plugin/codex/`,
-  `plugin/hermes/`, `plugin/kilocode/`, `plugin/dsh/`, `plugin/antigravity/`
-  — the eight clients.
+  `plugin/hermes/`, `plugin/kilocode/`, `plugin/dsh/`, `plugin/antigravity/`,
+  `plugin/qwen/` — the nine clients.
   All built from source per request; there is no artifact to regenerate.
 - **Every harness has its own plugin.** A client is a complete file (or
   package) in its own folder, served from that folder only. A harness whose
@@ -1012,6 +1012,53 @@ an operator, and only DMs use it (see "Station links").
   signal: a thread stays loaded long after its last subscriber leaves. There is no launcher script and there must not be one — the user
   rejected shipping one outright; the single line above is the supported
   launch.
+- `plugin/qwen/` is **Qwen Code's own client** (2026-12-06), a Qwen extension
+  folder: `qwen-extension.json` (named `a2a`, one MCP server: `python3 -B -I
+  ${extensionPath}${/}a2a-qwen.py`) and `a2a-qwen.py`, a COPY of Codex's
+  client with the app-server, presence and reaper replaced by Qwen's own
+  cross-session inbox. Plan and phase-0 results: `plans/qwen-client.md`.
+  - **Only Qwen Code 0.29+, the npm release.** Qwen ships two lines: npm
+    `@qwen-code/qwen-code` (0.29.x, stable, released daily) has the inbox; the
+    native "1.0 Preview" (curl installer, `~/.qwen/bin/qwen/…`, branch
+    `v1.0.0-preview`, pre-releases only, Qoder-based) has no `extensions` or
+    `sessions` command and no messaging strings in its binary. The user first
+    had the Preview, and the probe never loaded. The installer reads `qwen
+    --version` and puts the Preview under "Needs you".
+  - **The protocol** is Qwen's own, documented for outside programs
+    (`docs/users/features/cross-session-protocol.md`, shipped in the npm
+    package too): registry `$QWEN_HOME/sessions/<pid>.json`; one UNIX socket
+    per session; one message per connection (auth line + frame, half-close);
+    receipts come back as connections to OUR socket, authenticated with our
+    `replyToken`.
+  - **Measured on 0.29.5, the user's Mac:** the MCP server started at launch
+    had `QWEN_CODE_MESSAGING_SOCKET`/`_TOKEN` (one launch; Qwen sets them
+    after binding, so not promised); the record is at our ppid (depth 1),
+    `ipcPath` present at once, `sessionId == QWEN_CODE_SESSION_ID`; a frame
+    with the child token got `delivered` at once, and the idle session
+    started a turn by itself; the MCP `instructions` reach the model; a plain
+    folder in `~/.qwen/extensions/` loads with no command.
+  - **Token order:** the child token only when `QWEN_CODE_MESSAGING_SOCKET`
+    is the record's `ipcPath`; else the controller grant
+    (`~/.qwen/a2a-controller.json`, minted by the installer with `qwen
+    sessions controllers add --label a2a --json`, 0600, written to a .tmp and
+    moved); else the record's `ipcToken` → held in `/peers`, and the doctor's
+    `push_host` fails for the user. No `fromMode` is ever asserted.
+  - **Ack by receipt:** `delivered`/`denied` ack; `held` waits (counted in
+    the doctor); `dropped`/`expired` go back in the queue after
+    `RETRY_S`; `misaddressed` re-reads the record and re-sends at once if the
+    session id changed, else after `RETRY_S` (never a hot loop); `refused`
+    stops sending and releases the stream until `fix=true`. No receipt in
+    `RECEIPT_S` → the SAME msgId again (Qwen repeats its verdict for a
+    settled id), twice, then the messages are released unacked.
+  - **Gathering:** Qwen hands one peer message per turn and never merges, so
+    a burst within `GATHER_S` (3 s, at most 10 s) goes as one frame with the
+    shared `[a2a] N messages arrived…` header.
+  - **Off means silent:** no brief, no stream, no inbox socket (turning off
+    live closes it). No `QWEN.md`: Qwen loads an extension's context file in
+    every project.
+  - Tests: `test_qwen_client.py` (the real process against a fake broker and
+    a fake Qwen session/inbox), `test_qwen_contract.py` (`QWEN_SRC`: a
+    checkout or the unpacked npm package), and Qwen in every parity suite.
 - `DEPLOY.md` — authoritative operations manual (nginx, backups, admin endpoints, env vars,
   troubleshooting). Read it before changing anything deployment-related.
 - `old/OCR/` — a stale earlier snapshot of the project. **Not the active code; ignore it.**
@@ -1386,10 +1433,37 @@ Why each host needed it, read from its source or docs:
     `DATA_DIR/a2a-interrupted.json`, keyed by agent.
   - The next instance in the SAME process (`sameProcess`), within 60 s, sends
     one nudge into that root session; then the note is deleted.
-  - An idle event (a normal end, or the human's Esc) clears the open turn
-    first, so no note is written.
+  - An idle event (a normal end) clears the open turn first, so no note is
+    written.
 - **Doctor:** `push.last_resume`.
 - **OpenCode:** not ported; its log has not shown this.
+
+**0.7.1: the resume did nothing until this fix (2026-12-06).**
+- **The trigger, confirmed from Kilo's source** (Kilo-Org/kilocode `main`):
+  - A login-based provider renews its token inside a request and saves it
+    with `client.auth.set`: xAI in `packages/opencode/src/plugin/xai.ts` ~601,
+    ChatGPT in `kilocode/provider/codex-refresh.ts:103`.
+  - That handler always calls `invalidateAfterProviderAuthChange` →
+    `disposeAll()` (`server/routes/instance/httpapi/handlers/control.ts:25-27`).
+  - This aborts the turn that asked for the token, on the first request after
+    the token's lifetime (about an hour for xAI).
+- **The bug in 0.7.0:**
+  - Kilo sends `session.error` and then `session.idle` for the aborted turn
+    before it unloads the plugin (log: 28.013, 28.013, unload 28.014).
+  - The client cleared the open turn on that idle, so `stop()` noted nothing.
+  - The 0.7.0 plan had assumed no idle came in between, without checking.
+- **The fix (`ABORT_GRACE_MS`, 2 s):**
+  - An idle within 2 s of a `session.error` on the open turn keeps it, and a
+    timer clears it after 2 s.
+  - An unload in that window notes the turn and the next instance resumes it.
+  - A human Esc (error, idle, no unload) is cleared when the timer fires.
+  - A plain idle with no error clears at once, as before.
+- **Tests:** `test_kilocode_batching` `resume` runs in Kilo's order, and `esc`
+  covers the human case.
+- **Upstream:** the real cure is in Kilo. Its handler should not dispose when
+  only the OAuth tokens rotated, because the plugins re-read auth on every
+  request. The patch is in `plans/kilo-interrupted-fix.md`; the user decides
+  whether to submit it.
 
 ## What the broker keeps of a client: the doctor's last finding, nothing else
 

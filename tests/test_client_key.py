@@ -39,6 +39,7 @@ OPENCODE = PLUGIN / "opencode" / "a2a-opencode.js"
 KILOCODE = PLUGIN / "kilocode" / "a2a-kilocode.js"
 DSH = PLUGIN / "dsh" / "a2a-dsh.js"
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 
 fails: list[str] = []
 
@@ -185,6 +186,31 @@ def main() -> int:
           "behind", ok, files)
     for k in ("PLUGIN_DATA", "PWD"):
         os.environ.pop(k, None)
+
+    # Qwen Code: secret under QWEN_HOME, scope from the process's cwd (qwen
+    # starts its MCP servers in the session's directory).
+    qwen_home = tmp / "qwen-home"
+    qwen_home.mkdir()
+    (qwen_home / "a2a-client.secret").write_text(secret_hex)
+    os.environ["QWEN_HOME"] = str(qwen_home)
+    qwen = load(QWEN, "key_qwen")
+    check("qwen: the same secret and scope give the same key as Claude's",
+          qwen.client_key() == identity.client_key(os.getcwd(), str(store)),
+          "the formulas drifted")
+    race = tmp / "qwen-race"
+    out = concurrently([[sys.executable, "-B", "-c",
+                         "import importlib.util;"
+                         f"s=importlib.util.spec_from_file_location('q',{str(QWEN)!r});"
+                         "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+                         "print(m.client_key())"]] * 6,
+                       env=clean_env(A2A_URL="http://127.0.0.1:1", A2A_TOKEN="t",
+                                     QWEN_HOME=str(race)))
+    check("qwen: 6 processes racing on an empty home derive ONE key",
+          len(set(out)) == 1 and out[0].startswith("a2a_ck_"), str(out))
+    ok, files = secret_state(race, "a2a-client.secret")
+    check("qwen: exactly one secret, mode 0600, no temp file left behind",
+          ok, files)
+    os.environ.pop("QWEN_HOME", None)
 
     # Pi: its derivation, lifted verbatim — Pi itself cannot be imported here.
     src = PI.read_text()

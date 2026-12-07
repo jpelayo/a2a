@@ -927,6 +927,89 @@ def main() -> int:
               "restart", code == 0 and "already current" in out
               and "quit agy" not in out, out[-1200:])
 
+        # --- Qwen Code: the extension folder, and the controller grant -------
+        ctl_token = "qpc_" + "ab" * 32
+
+        def qwen_machine(base, version):
+            home, bin_, cwd = base / "home", base / "bin", base / "cwd"
+            for d in (home / ".qwen", bin_, cwd):
+                d.mkdir(parents=True, exist_ok=True)
+            log = base / "commands.log"
+            p = bin_ / "qwen"
+            p.write_text(
+                "#!/bin/sh\n"
+                f'echo "qwen $*" >> "{log}"\n'
+                'case "$1" in\n'
+                f'  --version) echo "{version}" ;;\n'
+                "  sessions) echo '{\"id\":\"c1\",\"label\":\"a2a\","
+                f"\"token\":\"{ctl_token}\",\"createdAt\":\"x\"}}' ;;\n"
+                "esac\n")
+            p.chmod(0o755)
+            return home, bin_, cwd, log
+
+        m9 = root / "m9"
+        home, bin_, cwd, log = qwen_machine(m9, "0.29.5")
+        code, out = run_installer(installer, home, bin_, cwd, [
+            "all",          # the one harness found: Qwen Code
+            TOKEN,
+            "y",            # install
+            "y",            # run the command
+        ])
+        check("qwen: the installer finishes", code == 0, out[-1500:])
+        xdir = home / ".qwen" / "extensions" / "a2a"
+        names = sorted(q.name for q in xdir.iterdir()) if xdir.is_dir() else []
+        check("qwen: the extension lands in ~/.qwen/extensions/a2a, where "
+              "Qwen loads it with no command",
+              names == ["a2a-qwen.py", "qwen-extension.json"], str(names))
+        srv = (xdir / "a2a-qwen.py").read_text() if names else ""
+        check("qwen: with the token baked into the server's seam",
+              f'"token": "{TOKEN}"' in srv and "A2A_BAKED = {}" not in srv,
+              srv[:120])
+        ran = log.read_text().splitlines() if log.is_file() else []
+        check("qwen: it asked qwen its version, and ran the ONE command that "
+              "adds a2a as a trusted controller",
+              "qwen --version" in ran
+              and "qwen sessions controllers add --label a2a --json" in ran,
+              str(ran))
+        grant = home / ".qwen" / "a2a-controller.json"
+        try:
+            got = json.loads(grant.read_text())
+            mode = grant.stat().st_mode & 0o777
+        except Exception:
+            got, mode = {}, None
+        check("qwen: the grant is kept where the client reads it, 0600, and "
+              "its token is never printed",
+              got.get("token") == ctl_token and mode == 0o600
+              and ctl_token not in out, f"{got} {oct(mode or 0)}")
+        check("qwen: no temp file is left beside it",
+              not (home / ".qwen" / "a2a-controller.json.tmp").exists())
+        check("qwen: the next steps say to enable a2a in a project",
+              "enable a2a here" in out and "Qwen Code" in out, out[-1500:])
+        log.unlink()
+        code, out = run_installer(installer, home, bin_, cwd, [
+            "all", TOKEN, "y"])
+        ran = log.read_text().splitlines() if log.is_file() else []
+        check("qwen: run again, it is already current, asks for no restart "
+              "and mints no second grant",
+              code == 0 and "already current" in out
+              and "restart your running qwen" not in out
+              and not any("controllers add" in r for r in ran),
+              out[-1200:] + str(ran))
+
+        m10 = root / "m10"
+        home, bin_, cwd, log = qwen_machine(m10, "1.0.0-preview.2")
+        code, out = run_installer(installer, home, bin_, cwd, [
+            "all", TOKEN, "y"])
+        ran = log.read_text().splitlines() if log.is_file() else []
+        check("qwen 1.0 Preview: the installer says it cannot work there and "
+              "how to get the npm release",
+              code == 0 and "1.0.0-preview.2" in out
+              and "npm install -g @qwen-code/qwen-code" in out, out[-1500:])
+        check("qwen 1.0 Preview: and offers no controller command (it has no "
+              "sessions command)",
+              not any("controllers" in r for r in ran)
+              and "controllers add" not in out, str(ran))
+
         # --- a Hermes that runs its chats in a gateway ------------------------
         m7 = root / "m7"
         home, bin_, cwd, log = machine(m7, gateway_chats=True)

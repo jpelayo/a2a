@@ -46,6 +46,7 @@ PLUGIN = HERE.parent / "deploy" / "plugin"
 CHANNEL = PLUGIN / "a2a" / "server" / "a2a-channel.py"
 CODEX = PLUGIN / "codex" / "a2a-codex.py"
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 PI = PLUGIN / "pi" / "index.ts"
 OPENCODE = PLUGIN / "opencode" / "a2a-opencode.js"
 KILOCODE = PLUGIN / "kilocode" / "a2a-kilocode.js"
@@ -320,18 +321,36 @@ def run_agy(fb, tmp) -> dict:
     return {"schema": props, "results": texts, "project": proj}
 
 
+def run_qwen(fb, tmp) -> dict:
+    """As qwen runs it: a child of this process, in the project, with a
+    session record of its own (named after this pid, its parent) so the
+    pump can start."""
+    proj = tmp / "qwen-proj"
+    proj.mkdir()
+    (proj / ".a2a.json").write_text(json.dumps(PROJECT))
+    qhome = tmp / "qwen-home"
+    (qhome / "sessions").mkdir(parents=True)
+    (qhome / "sessions" / f"{os.getpid()}.json").write_text(json.dumps({
+        "schemaVersion": 1, "pid": os.getpid(), "sessionId": "s-prop",
+        "name": "prop-00", "kind": "tui",
+        "ipcPath": str(qhome / "nobody.sock"), "ipcToken": "0" * 64}))
+    env = dict(base_env(fb, tmp), QWEN_HOME=str(qhome))
+    props, texts = mcp([sys.executable, "-B", "-I", str(QWEN)], env, proj)
+    return {"schema": props, "results": texts, "project": proj}
+
+
 # The clients with a project switch, and the key each writes.
 SWITCH = {"Codex": "enabled_codex", "Pi": "enabled_pi",
           "OpenCode": "enabled_opencode", "Kilo Code": "enabled_kilocode",
           "DeepSeek Harness": "enabled_dsh",
-          "Antigravity": "enabled_antigravity"}
+          "Antigravity": "enabled_antigravity", "Qwen Code": "enabled_qwen"}
 # What a pump that started asks first. Codex opens /stream only with the
 # launch line's socket — a session that cannot render must not take the
 # inbox (test_codex_client) — so there it is the pump's /me; and an OFF
 # Codex asks the broker nothing at all (test_project_gate).
 STARTED = {"Codex": "/me", "Pi": "/stream", "OpenCode": "/stream",
            "Kilo Code": "/stream", "DeepSeek Harness": "/stream",
-           "Antigravity": "/stream"}
+           "Antigravity": "/stream", "Qwen Code": "/stream"}
 
 
 def started(label, calls):
@@ -363,10 +382,12 @@ def run(label, fn, refuse=False):
 # The folder each driver above runs the client in, and the harness suffix.
 FOLDER = {"Claude Code": "cc", "Codex": "codex-proj", "Pi": "pi",
           "OpenCode": "opencode", "Kilo Code": "kilocode",
-          "DeepSeek Harness": "dsh", "Antigravity": "agy-proj"}
+          "DeepSeek Harness": "dsh", "Antigravity": "agy-proj",
+          "Qwen Code": "qwen-proj"}
 SUFFIX = {"Claude Code": "claude", "Codex": "codex", "Pi": "pi",
           "OpenCode": "opencode", "Kilo Code": "kilo",
-          "DeepSeek Harness": "dsh", "Antigravity": "antigravity"}
+          "DeepSeek Harness": "dsh", "Antigravity": "antigravity",
+          "Qwen Code": "qwen"}
 
 
 def asked(fb) -> list[tuple[str, str]]:
@@ -487,7 +508,7 @@ def main() -> int:
                       ("Kilo Code", run_own_js("kilocode", KILOCODE,
                                                KILOCODE_HARNESS)),
                       ("DeepSeek Harness", run_own_js("dsh", DSH, DSH_HARNESS)),
-                      ("Antigravity", run_agy)):
+                      ("Antigravity", run_agy), ("Qwen Code", run_qwen)):
         out, fb = run(label, fn)
         sent = [b for p, b in fb.bodies if p == "/me/proposals"]
         if "error" in out:

@@ -44,6 +44,7 @@ CODEX = PLUGIN / "codex" / "a2a-codex.py"
 HERMES = PLUGIN / "hermes" / "__init__.py"
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
 AGY_HOOK = PLUGIN / "antigravity" / "a2a-stop.py"
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 
 fails: list[str] = []
 
@@ -230,6 +231,24 @@ def main() -> int:
           "starts the server, hooks.json runs the Stop and SessionStart "
           "hooks, rules/AGENTS.md "
           "is there", ok, detail)
+
+    # Qwen Code: the MCP server, and the manifest Qwen reads to start it — a
+    # typo there loads an extension with no server.
+    os.environ["QWEN_HOME"] = tempfile.mkdtemp(prefix="a2a-load-qwen-")
+    python_client(QWEN, "qwen", ("handle", "pump", "courier", "BRIEF",
+                                 "TOOLS"))
+    try:
+        manifest = json.loads((QWEN.parent / "qwen-extension.json")
+                              .read_text())
+        server = manifest["mcpServers"]["a2a"]
+        ok = (manifest.get("name") == "a2a"
+              and server["command"] == "python3"
+              and server["args"][-1] == "${extensionPath}${/}" + QWEN.name)
+        detail = str(manifest)
+    except Exception as e:
+        ok, detail = False, f"{type(e).__name__}: {e}"
+    check("qwen: qwen-extension.json names the extension a2a and starts "
+          "the server from the extension folder", ok, detail)
 
     print()
     for f in fails:

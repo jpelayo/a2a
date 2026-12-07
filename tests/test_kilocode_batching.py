@@ -14,8 +14,12 @@
              message was already acked, so nothing brought it back and the
              session sat idle. Now the instance being disposed notes the open
              turn, and the next one in the same process nudges the session
-             once. A turn that ended at idle (normally, or by the human's
-             Esc) is not resumed, nor is an old note or another process's.
+             once. Kilo sends session.error and session.idle for the aborted
+             turn BEFORE it unloads the plugin, so the resume case runs in
+             that order; 0.7.0 took that idle for a normal end and noted
+             nothing. A turn that ended at idle, or by the human's Esc (error
+             and idle with no unload in the next 2 s), is not resumed, nor is
+             an old note or another process's.
 
 The REAL client in a Worker with KILO_PROCESS_ROLE=worker (Kilo's TUI server,
 the only Kilo process that receives), a fake Kilo SDK client and a fake broker.
@@ -164,12 +168,23 @@ if (job.name === "cap") {
   out.prompts = texts()
   out.acks = acks()
 }
+// Kilo's own order when it disposes mid-turn (its log, 2026-12-06): the turn
+// is aborted, session.error and session.idle reach this instance, and only
+// then is it unloaded, all within milliseconds. A human Esc is the same
+// error and idle with no unload after them.
+const abort = async (hooks) => {
+  await hooks.event({ event: { type: "session.error", properties: {
+    sessionID: "ses_x", error: { name: "MessageAbortedError" } } } })
+  status = {}
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_x" } } })
+}
 if (job.name === "resume") {
   const h = await start()
   streams.at(-1).push(msg("m1"))           // idle: straight in, a turn of ours
   await wait(600)
   busy()                                   // that turn is running...
-  h.dispose()                              // ...when Kilo disposes us
+  await abort(h)                           // ...when Kilo aborts it
+  h.dispose()                              // ...and disposes us
   out.note_written = existsSync(NOTE)
   out.note = out.note_written ? JSON.parse(readFileSync(NOTE, "utf8")) : null
   status = {}                              // the abort leaves the session idle
@@ -187,6 +202,20 @@ if (job.name === "finished") {
   await wait(600)
   await idle(h)                            // the turn ended (or the human's Esc)
   h.dispose()
+  out.note_written = existsSync(NOTE)
+  const before = prompts.length
+  const h2 = await start()
+  out.after = prompts.slice(before).map((p) => p.text)
+  h2.dispose()
+}
+if (job.name === "esc") {
+  const h = await start()
+  streams.at(-1).push(msg("m1"))
+  await wait(600)
+  busy()
+  await abort(h)                           // the human pressed Esc
+  await wait(2500)                         // no unload follows
+  h.dispose()                              // a later, unrelated reload
   out.note_written = existsSync(NOTE)
   const before = prompts.length
   const h2 = await start()
@@ -237,8 +266,8 @@ def main() -> int:
         driver = base / "driver.mjs"
         driver.write_text(DRIVER)
         jobs = []
-        for name in ("burst", "one", "cap", "resume", "finished", "old",
-                     "other", "foreign"):
+        for name in ("burst", "one", "cap", "resume", "esc", "finished",
+                     "old", "other", "foreign"):
             home = base / name
             home.mkdir()
             jobs.append({"name": name, "script": str(scenario),
@@ -312,8 +341,15 @@ def main() -> int:
         check("resume: the doctor shows it",
               lr.get("session") == "ses_x" and lr.get("messages") == 1, str(lr))
 
+        e = r.get("esc", {})
+        check("esc: error and idle with no unload after them leave no note",
+              e.get("note_written") is False, str(e)[:200])
+        check("esc: and no nudge",
+              not any("interrupted" in t for t in e.get("after", [])),
+              str(e.get("after"))[:200])
+
         f = r.get("finished", {})
-        check("a turn that ended at idle (or by Esc) leaves no note",
+        check("a turn that ended at idle leaves no note",
               f.get("note_written") is False, str(f)[:200])
         check("and no nudge",
               not any("interrupted" in t for t in f.get("after", [])),

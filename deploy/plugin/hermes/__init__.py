@@ -727,7 +727,7 @@ PROPOSE_SUFFIX = "hermes"
 # (a2a-claudecode -> a2a) and adds this harness's. A trailing -N after our own
 # suffix counts on (a2a-hermes -> a2a-hermes-2).
 VARIANT_RE = re.compile(r"^(.+?)-(claudecode|antigravity|opencode|claude|"
-                        r"codex|hermes|kilo|dsh|pi)(?:-(\d+))?$")
+                        r"codex|hermes|kilo|qwen|dsh|pi)(?:-(\d+))?$")
 
 
 def variant(agent_id):

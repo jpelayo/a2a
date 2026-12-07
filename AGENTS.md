@@ -13,9 +13,9 @@ broadcasts and shared markdown files, and it never runs an agent.
 - **The broker** is one Python file, `deploy/a2a_mcp/a2a-mcp.py`, on MariaDB.
   It speaks MCP (`/mcp/`) and REST, pushes messages over `/stream`, and has a
   CLI and a curses TUI for the operator.
-- **Eight clients**, one folder each in `deploy/plugin/`: Claude Code (`a2a/`),
-  OpenCode, Kilo Code, DeepSeek Harness (`dsh/`), Pi, Codex, Hermes and the
-  Antigravity CLI (`antigravity/`).
+- **Nine clients**, one folder each in `deploy/plugin/`: Claude Code (`a2a/`),
+  OpenCode, Kilo Code, DeepSeek Harness (`dsh/`), Pi, Codex, Hermes, the
+  Antigravity CLI (`antigravity/`) and Qwen Code (`qwen/`, 0.29+ npm only).
 - **One installer**, `deploy/plugin/installer/a2a-install.py`, served at
   `/install`, installs and updates all of them.
 
@@ -81,9 +81,10 @@ python3 a2a_mcp/a2a-mcp.py station|token|agent ...
 docker compose up -d --build            # production
 ```
 
-The tests need no MariaDB: `tests/fakemaria/` stands in for it. Five contract
+The tests need no MariaDB: `tests/fakemaria/` stands in for it. Six contract
 tests read upstream checkouts (`HERMES_SRC`, `OPENCODE_SRC`, `KILO_SRC`,
-`DSH_SRC`, `CODEX_SRC`) and are skipped without them.
+`DSH_SRC`, `CODEX_SRC`, `QWEN_SRC`) and are skipped without them. `QWEN_SRC`
+may also be the unpacked `@qwen-code/qwen-code` npm package.
 
 ## COMMUNICATIONS AND MESSAGING
 

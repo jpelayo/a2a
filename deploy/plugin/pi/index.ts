@@ -306,7 +306,7 @@ export default function (pi: ExtensionAPI) {
   // (a2a-claudecode → a2a) and adds this harness's: a2a-pi. A trailing -N
   // after our own suffix counts on (a2a-pi → a2a-pi-2).
   const VARIANT_RE = new RegExp("^(.+?)-(claudecode|antigravity|opencode|" +
-    "claude|codex|hermes|kilo|dsh|pi)(?:-(\\d+))?$");
+    "claude|codex|hermes|kilo|qwen|dsh|pi)(?:-(\\d+))?$");
   function variant(id: string): string {
     const m = String(id || "").match(VARIANT_RE);
     const stem = m ? m[1] : id;

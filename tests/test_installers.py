@@ -367,6 +367,44 @@ def main() -> int:
         check("a bad token 404s on the antigravity route", bad_ag[0] == 404,
               str(bad_ag[0]))
 
+        # --- Qwen Code: a Qwen extension folder with its own client ---------
+        code, body, ctype = get(f"{base}/install/qwen/{token}")
+        check("qwen: served", code == 200, f"HTTP {code}")
+        check("qwen: is application/gzip", "gzip" in ctype, ctype)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as t:
+                qmembers = {m.name: t.extractfile(m).read().decode()
+                            for m in t.getmembers() if m.isfile()}
+        except Exception as e:
+            qmembers = {}
+            check("qwen: extracts as a gzipped tar", False, repr(e))
+        check("qwen: exactly the extension — the manifest and the server",
+              sorted(qmembers) == ["a2a-qwen.py", "qwen-extension.json"],
+              str(sorted(qmembers)))
+        qsrc = (ROOT / "deploy" / "plugin" / "qwen" / "a2a-qwen.py").read_text()
+        served = qmembers.get("a2a-qwen.py", "")
+        check("qwen: the server is its own client with the credentials baked "
+              "into its seam — nothing else changed",
+              "A2A_BAKED = {}" not in served and token in served
+              and served.replace(served.split("A2A_BAKED = ", 1)[-1]
+                                 .split("\n", 1)[0], "{}", 1) == qsrc,
+              served[:120])
+        check("qwen: the docstring still opens the file (the seam is "
+              "replaced, never prepended)", served.startswith("#!/usr/bin/env"))
+        try:
+            qman = json.loads(qmembers.get("qwen-extension.json", "{}"))
+        except ValueError:
+            qman = {}
+        check("qwen: qwen-extension.json names the extension a2a, version "
+              "stamped, and carries no credential",
+              qman.get("name") == "a2a"
+              and qman.get("version") == health.get("version")
+              and token not in qmembers.get("qwen-extension.json", ""),
+              str(qman))
+        bad_q = get(f"{base}/install/qwen/a2a_st_wrong")
+        check("a bad token 404s on the qwen route", bad_q[0] == 404,
+              str(bad_q[0]))
+
         # --- the installer: public, and carrying no secret -------------------
         # Reached with NO bearer: it is what a user runs before they have
         # typed a token anywhere, so the auth middleware must let it through.

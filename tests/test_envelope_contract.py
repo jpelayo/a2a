@@ -39,6 +39,7 @@ DSH = PLUGIN / "dsh" / "a2a-dsh.js"
 PI = PLUGIN / "pi" / "index.ts"
 CODEX = PLUGIN / "codex" / "a2a-codex.py"
 AGY = PLUGIN / "antigravity" / "a2a-antigravity.py"
+QWEN = PLUGIN / "qwen" / "a2a-qwen.py"
 HERMES = PLUGIN / "hermes" / "__init__.py"
 BROKER = HERE.parent / "deploy" / "a2a_mcp" / "a2a-mcp.py"
 
@@ -225,6 +226,20 @@ def main() -> int:
           ax.envelope(MSG) == named and ax.envelope(ROOM) == room,
           f"{ax.envelope(MSG)!r} vs {named!r}")
 
+    # --- Qwen Code: its own copy, the same string ------------------------------
+    os.environ["QWEN_HOME"] = tempfile.mkdtemp(prefix="a2a-env-qwen-")
+    spec = importlib.util.spec_from_file_location("a2a_qwen", QWEN)
+    qx = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qx)
+    check("qwen renders byte-identically to codex, both shapes",
+          qx.envelope(MSG) == named and qx.envelope(ROOM) == room,
+          f"{qx.envelope(MSG)!r} vs {named!r}")
+    check("qwen: a burst is headed with its count, envelopes in arrival "
+          "order — the same shape as the other clients",
+          qx.batch_text([named]) == named
+          and qx.batch_text([named, room]) == hx.batch_text([named, room]),
+          qx.batch_text([named, room])[:80])
+
     # --- a DM over a station link: the sender is "name@station" --------------
     # The broker signs a DM that crossed a link as "alice@A", and the reply is
     # send_dm(to=<that sender>) — so every client must hand the string over
@@ -240,6 +255,7 @@ def main() -> int:
     spec.loader.exec_module(cl)
     rendered = {"codex": cl.envelope(LINKED), "hermes": hx.envelope(LINKED),
                 "antigravity": ax.envelope(LINKED),
+                "qwen": qx.envelope(LINKED),
                 "opencode": node_envelopes(OPENCODE, (LINKED,))[0],
                 "kilocode": node_envelopes(KILOCODE, (LINKED,))[0],
                 "dsh": node_envelopes(DSH, (LINKED,))[0],
@@ -265,7 +281,8 @@ def main() -> int:
     cx = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cx)
     trimmed = {"codex": cx._confirm(raw_json), "hermes": hx._confirm(raw_json),
-               "antigravity": ax._confirm(raw_json)}
+               "antigravity": ax._confirm(raw_json),
+               "qwen": qx._confirm(raw_json)}
 
     spec = importlib.util.spec_from_file_location("a2a_broker_r", BROKER)
     br = importlib.util.module_from_spec(spec)
@@ -304,7 +321,7 @@ def main() -> int:
     for label, path in (("claude", CLAUDE), ("opencode", OPENCODE),
                         ("kilocode", KILOCODE), ("dsh", DSH),
                         ("pi", PI), ("codex", CODEX), ("hermes", HERMES),
-                        ("antigravity", AGY)):
+                        ("antigravity", AGY), ("qwen", QWEN)):
         src = path.read_text()
         check(f"{label}: no delivered field is called 'to' any more",
               'm.to' not in src and 'm["to"]' not in src

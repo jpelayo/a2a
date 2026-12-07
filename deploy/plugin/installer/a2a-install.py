@@ -24,8 +24,8 @@ What it does, in order:
      waits for ENTER;
   6. writes the files — overwriting in place, deleting nothing;
   7. lists the harness commands still needed (`codex mcp add`, `hermes …
-     plugins enable`, `dsh plugin --profile web add`, …) and asks before
-     running any of them;
+     plugins enable`, `dsh plugin --profile web add`, `qwen sessions
+     controllers add`, …) and asks before running any of them;
   8. prints what is left for you: launch lines, "enable a2a here", approval.
 
 The screens are curses, like `hermes plugins`. With no terminal for them it
@@ -57,6 +57,13 @@ HOME = Path.home()
 # ~/.dsh. The a2a package and its state live in <it>/a2a.
 DSH_HOME = Path(os.environ.get("DSH_HOME", "").strip() or HOME / ".dsh")
 DSH_PACKAGE = "a2a-dsh"
+# Qwen Code's home, as Qwen resolves it: $QWEN_HOME, else ~/.qwen. The a2a
+# extension goes in <it>/extensions/a2a; the controller grant beside it.
+QWEN_HOME = Path(os.environ.get("QWEN_HOME", "").strip() or HOME / ".qwen")
+QWEN_CONTROLLER = QWEN_HOME / "a2a-controller.json"
+# The npm release has the session inbox a2a delivers through; the native
+# "1.0 Preview" has none (and no extensions).
+QWEN_NPM = "npm install -g @qwen-code/qwen-code"
 
 # Hermes counts a directory as a profile only when it holds one of these.
 # A bare directory is ignored by `profile list`, by gateways and by -p, so it
@@ -87,6 +94,7 @@ HARNESSES = (
     ("kilocode", "Kilo Code", True, ".config/kilo", "kilo"),
     ("dsh", "DeepSeek Harness", True, ".dsh", "dsh"),
     ("antigravity", "Antigravity CLI", True, ".gemini/antigravity-cli", "agy"),
+    ("qwen", "Qwen Code", True, ".qwen", "qwen"),
 )
 # What an agy permission allow rule for a2a's tools looks like: plugin a2a,
 # server a2a. MCP tools ask before every call until it is added.
@@ -111,6 +119,9 @@ def install_dir(key, profile_home=None):
         # (its documented global install place; both the CLI and the app
         # load it from here).
         "antigravity": HOME / ".gemini" / "config" / "plugins" / "a2a",
+        # A Qwen extension folder: Qwen loads every folder here at startup,
+        # with no command (measured on 0.29.5).
+        "qwen": QWEN_HOME / "extensions" / "a2a",
     }.get(key) or (profile_home / "plugins" / "a2a")
 
 
@@ -142,7 +153,8 @@ def client_file(key, profile_home=None):
     return {"opencode": d / "a2a-opencode.js", "pi": d / "index.ts",
             "codex": d / "a2a-codex.py", "hermes": d / "__init__.py",
             "kilocode": d / "a2a-kilocode.js", "dsh": d / "a2a-dsh.js",
-            "antigravity": d / "a2a-antigravity.py"}.get(key)
+            "antigravity": d / "a2a-antigravity.py",
+            "qwen": d / "a2a-qwen.py"}.get(key)
 
 
 def installed_version(key, profile_home=None):
@@ -173,8 +185,40 @@ def installed_version(key, profile_home=None):
 
 def harness_found(key):
     home, binary = next((h[3], h[4]) for h in HARNESSES if h[0] == key)
-    where = DSH_HOME if key == "dsh" else HOME / home
+    where = {"dsh": DSH_HOME, "qwen": QWEN_HOME}.get(key) or HOME / home
     return where.is_dir() or shutil.which(binary) is not None
+
+
+_qwen_asked = {}
+
+
+def qwen_version():
+    """`qwen --version` as it prints it ("0.29.5"), "" when it cannot be
+    asked. Read-only, asked once per run, and its output is read, never
+    shown."""
+    if "v" not in _qwen_asked:
+        try:
+            r = subprocess.run(["qwen", "--version"],
+                               stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True,
+                               errors="replace", timeout=30)
+            m = re.search(r"\d+\.\d+\.\d+\S*", r.stdout or "")
+            _qwen_asked["v"] = m.group(0) if m else ""
+        except (OSError, subprocess.SubprocessError):
+            _qwen_asked["v"] = ""
+    return _qwen_asked["v"]
+
+
+def qwen_has_inbox(version):
+    """Whether this Qwen Code can be delivered into: 0.29 or later on the
+    0.x line (the npm release). The 1.x "Preview" has no session inbox and
+    loads no extensions. None when the version is not known."""
+    m = re.match(r"(\d+)\.(\d+)\.", version or "")
+    if not m:
+        return None
+    major, minor = int(m.group(1)), int(m.group(2))
+    return major == 0 and minor >= 29
 
 
 def dsh_profile_has(profile):
@@ -381,7 +425,8 @@ def fetch(key, token, agent="", profile=""):
             "pi": f"/install/pi/{q}", "codex": f"/install/codex/{q}",
             "hermes": f"/install/hermes/{q}", "kilocode": f"/install/kilocode/{q}",
             "dsh": f"/install/dsh/{q}",
-            "antigravity": f"/install/antigravity/{q}"}[key]
+            "antigravity": f"/install/antigravity/{q}",
+            "qwen": f"/install/qwen/{q}"}[key]
     query = {}
     if key != "claude" and agent:
         query["agent"] = agent
@@ -1298,6 +1343,22 @@ def setup_needed(targets):
                          "0.172 starts MCP servers only at their first tool "
                          "call; this applies to all of them, as before 0.172",
                          ["codex", "features", "disable", CODEX_LAZY]))
+        if t.key == "qwen" and qwen_has_inbox(qwen_version()) \
+                and not QWEN_CONTROLLER.is_file():
+            # The fallback token: a session hands its own to the servers it
+            # starts once its inbox is bound, which it does not promise to do
+            # before it starts a2a. Without either, every message waits for
+            # review in /peers. Written 0600, beside and then into place, so
+            # a failure leaves no empty file that would read as done.
+            tmp = QWEN_CONTROLLER.with_name(QWEN_CONTROLLER.name + ".tmp")
+            cmds.append((t.label, "let a2a deliver into your sessions as a "
+                         "trusted controller (Qwen's own grant; `qwen "
+                         "sessions controllers remove` takes it back)",
+                         ["sh", "-c",
+                          "umask 077 && qwen sessions controllers add "
+                          "--label a2a --json > " + shlex.quote(str(tmp))
+                          + " && mv " + shlex.quote(str(tmp)) + " "
+                          + shlex.quote(str(QWEN_CONTROLLER))]))
         if t.key == "hermes":
             enabled, allowed, _ = _hermes_config(t.dest.parent.parent)
             p = ["hermes", "-p", t.profile]
@@ -1489,8 +1550,26 @@ def next_steps(targets, pending, hermes_touched, failed=(), claude=None):
                       "a2a message arrives.",
                       "a2a receives in the agy CLI; the Antigravity app only "
                       "sends."])
+    if "qwen" in keys:
+        qv = qwen_version()
+        if qwen_has_inbox(qv) is False:
+            needs.append([f"Qwen Code: this qwen is {qv}, which has no session "
+                          "inbox and loads no extensions, so a2a cannot work "
+                          "there. Install Qwen Code 0.29 or later from npm:",
+                          f"   {QWEN_NPM}",
+                          "If both are installed, `which -a qwen` shows which "
+                          "one runs; `qwen --version` should say 0.29 or "
+                          "later."])
+        elif not qv:
+            steps.append(["Qwen Code: a2a needs Qwen Code 0.29 or later, from "
+                          f"npm ({QWEN_NPM}); the native 1.0 Preview has no "
+                          "session inbox."])
+        if "qwen" in changed and "qwen" not in first:
+            # Qwen starts an extension's MCP server once, at session start.
+            steps.append(["Qwen Code: restart your running qwen sessions, so "
+                          "they load the new a2a."])
     off = [NAMES[k] for k in ("opencode", "pi", "codex", "kilocode", "dsh",
-                              "antigravity")
+                              "antigravity", "qwen")
            if k in first]
     if off:
         names = (", ".join(off[:-1]) + " and " + off[-1] if len(off) > 1
@@ -1652,7 +1731,7 @@ def main():
                 ui.close()
                 print("a2a: no supported harness was found here (Claude Code, "
                       "OpenCode, Pi, Codex, Hermes, Kilo Code, DeepSeek "
-                      "Harness, Antigravity CLI).")
+                      "Harness, Antigravity CLI, Qwen Code).")
                 return 1
             picked = ui.checklist("Install or update a2a for which "
                                   "harnesses?", rows)

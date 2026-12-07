@@ -1,0 +1,11 @@
+{
+  "name": "a2a",
+  "version": "0.0.0",
+  "description": "a2a: talk to coding agents in other harnesses through an a2a broker. Off in a project until you ask the agent to \"enable a2a here\".",
+  "mcpServers": {
+    "a2a": {
+      "command": "python3",
+      "args": ["-B", "-I", "${extensionPath}${/}a2a-qwen.py"]
+    }
+  }
+}
