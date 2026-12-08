@@ -18,6 +18,19 @@ client's own inbox.
                   more is sent; a receipt that does not present the client's
                   own token is ignored;
   gathering       a burst becomes one frame, one turn;
+  no empty turns  Qwen re-runs a cancelled peer turn without limit, so a
+                  session's start sends none, frames carry no brief (it is
+                  the MCP instructions, or enable_a2a_here's reply), a taken
+                  id rides on the next tool result, and the opt-in catch-up
+                  goes once per Qwen session id, never on an MCP restart;
+  the brake       over BRAKE_N turns a window, messages wait unacked and go
+                  as one merged frame;
+  the log         every frame sent and every receipt;
+  the input file  a qwen watching dualOutput.inputFile (set before it
+                  started) gets each batch as one submit line there — a user
+                  message, which Esc cancels for good — acked once written,
+                  the file emptied when idle; set later, the inbox, and the
+                  doctor says to restart;
   the token       the session's own (child) when its socket is the record's,
                   else the controller grant, else the published token
                   (held, and the doctor says so);
@@ -83,6 +96,10 @@ class Broker:
         self.lines: "_queue.Queue[str]" = _queue.Queue()
         self.acked = []
         self.streams = 0
+        # Channels to list (a catch-up has something to ask about), and
+        # fields added to /me (a collision).
+        self.channels = []
+        self.me_extra = {}
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -120,11 +137,12 @@ class Broker:
                 if self.path == "/me":
                     return self._json({"agent": self.headers.get("X-A2A-Agent"),
                                        "registered": True,
-                                       "stations": ["default"]})
+                                       "stations": ["default"],
+                                       **outer.me_extra})
                 if self.path == "/healthz":
                     return self._json({"ok": True, "clients": ""})
                 if self.path == "/channels":
-                    return self._json({"channels": []})
+                    return self._json({"channels": outer.channels})
                 return self._json({"error": "nope"}, 404)
 
             def do_POST(self):
@@ -279,7 +297,10 @@ class Client:
         env.update(A2A_URL=broker.url, A2A_TOKEN="a2a_st_test",
                    QWEN_HOME=str(qhome), HOME=str(home),
                    A2A_QWEN_GATHER="0.6", A2A_QWEN_RECEIPT="1.5",
-                   A2A_QWEN_RETRY="1", PYTHONDONTWRITEBYTECODE="1")
+                   A2A_QWEN_RETRY="1", PYTHONDONTWRITEBYTECODE="1",
+                   # The brake is checked on its own client (section 16):
+                   # here a minute holds far more turns than a real one.
+                   A2A_QWEN_BRAKE="1000")
         env.update(env_extra or {})
         self.proc = subprocess.Popen(
             [sys.executable, "-B", "-I", str(CLIENT)], cwd=str(project),
@@ -305,10 +326,14 @@ class Client:
             if out.get("id") == self.n:
                 return out
 
-    def call(self, tool, args=None):
+    def call_all(self, tool, args=None):
+        """Every text block of a tool result."""
         res = self.rpc("tools/call", {"name": tool,
                                       "arguments": args or {}})["result"]
-        return res["content"][0]["text"]
+        return [c["text"] for c in res["content"]]
+
+    def call(self, tool, args=None):
+        return self.call_all(tool, args)[0]
 
     def status(self, fix=False):
         return json.loads(self.call("a2a_channel_status",
@@ -371,6 +396,9 @@ def main() -> int:
               and not (PLUGIN / "AGENTS.md").exists(), str(man))
 
         # --- 1. the child token, delivered, acked ----------------------------
+        # Channels to list, and pending mail would be found: the start of a
+        # session still sends NO turn (read_on_init is off by default here).
+        broker.channels = [{"name": "ops", "members": ["proj"]}]
         q1 = root / "q1"
         fake = FakeQwen(q1, me)
         fakes.append(fake)
@@ -380,6 +408,10 @@ def main() -> int:
               str(c.init)[:200])
         check("on: the stream is claimed once the session's inbox is found",
               wait_for(lambda: broker.streams >= 1), str(broker.streams))
+        check("on: the start of a session sends no turn — no catch-up note, "
+              "no brief (Qwen re-runs a cancelled peer turn without limit)",
+              not wait_for(lambda: len(fake.frames) > 0, timeout=1.5),
+              str(fake.frames[:1]))
         broker.push(msg("m1", "first"))
         check("a message reaches the session as one frame",
               wait_for(lambda: len(fake.frames) == 1), str(fake.frames))
@@ -389,8 +421,11 @@ def main() -> int:
               kind == "child" and f["toSessionId"] == "s-1"
               and os.path.exists(f["from"]) and len(f["replyToken"]) == 64,
               str((kind, {k: f[k] for k in ("toSessionId", "from")})))
-        check("the first frame carries the brief, then the envelope",
-              f["message"]["content"].startswith("You are a2a agent")
+        check("the first frame is the envelope alone: the brief is the MCP "
+              "instructions, never part of a turn",
+              f["message"]["content"].startswith('<channel source="a2a"')
+              and f["message"]["content"].endswith(">first</channel>")
+              and "You are a2a agent" not in f["message"]["content"]
               and fake.ids(f) == ["m1"], f["message"]["content"][:120])
         check("delivered -> acked on the broker",
               wait_for(lambda: "m1" in broker.acked), str(broker.acked))
@@ -406,9 +441,10 @@ def main() -> int:
               str(len(fake.frames)))
         f = fake.frames[1][1]
         check("headed with how many, every envelope in arrival order, no "
-              "second brief",
+              "brief",
               f["message"]["content"].startswith(
                   "[a2a] 3 messages arrived while you were working:")
+              and "You are a2a agent" not in f["message"]["content"]
               and fake.ids(f) == ["m2", "m3", "m4"], f["message"]["content"][:80])
         check("and all three are acked",
               wait_for(lambda: {"m2", "m3", "m4"} <= set(broker.acked)),
@@ -502,6 +538,21 @@ def main() -> int:
               == dict(before, fixed=[]), str(fx["fixed"]))
         check("its log is in QWEN_HOME, never in the extension folder",
               st["log_file"].startswith(str(q1)), st["log_file"])
+        logged = Path(st["log_file"]).read_text()
+        check("the log says every frame sent, with its message ids, and every "
+              "receipt",
+              re.search(r"frame \w{8} sent to s-1: 1 message\(s\) \[m1\]",
+                        logged) is not None
+              and re.search(r"frame \w{8} sent to s-1: 3 message\(s\) "
+                            r"\[m2, m3, m4\]", logged) is not None
+              and "receipt delivered for frame" in logged
+              and "receipt held for frame" in logged
+              and "receipt dropped for frame" in logged
+              and "receipt misaddressed for frame" in logged, logged[-1500:])
+        check("the doctor shows the brake, not holding anything",
+              st["push"]["brake"]["holding"] is False
+              and st["push"]["brake"]["times"] == 0
+              and st["push"]["catch_up"] is False, str(st["push"]))
         own = st["push"]["own_inbox"]
         c.close()
         clients.remove(c)
@@ -633,6 +684,235 @@ def main() -> int:
               and json.loads(Path(out["file"]).read_text())
               .get("enabled_qwen") is True
               and wait_for(lambda: broker.streams > sb), str(out))
+        check("and its reply carries the brief, which this session's "
+              "instructions did not (it started with a2a off)",
+              (out.get("brief") or "").startswith("You are a2a agent")
+              and "brief" in out.get("next_step", ""), str(out)[:300])
+        check("turning it on sends no turn by itself",
+              not wait_for(lambda: len(fake7.frames) > 0, timeout=1.5),
+              str(fake7.frames[:1]))
+        broker.push(msg("e1", "after enable"))
+        check("and the first message after it is the envelope alone",
+              wait_for(lambda: len(fake7.frames) == 1)
+              and fake7.frames[0][1]["message"]["content"].startswith(
+                  '<channel source="a2a"'), str(fake7.frames[:1]))
+        again = json.loads(c.call("enable_a2a_here", {"enabled": True}))
+        check("a second enable does not repeat the brief",
+              "brief" not in again, str(again)[:200])
+        c.close()
+        clients.remove(c)
+
+        # --- 14. read_on_init: one catch-up per Qwen SESSION ------------------
+        q8 = root / "q8"
+        fake8 = FakeQwen(q8, me, session_id="s-c1")
+        fakes.append(fake8)
+        on_init = {"A2A_READ_ON_INIT": "1"}
+        sb = broker.streams
+        c = spawn("proj-catch", q8, fake8, extra=on_init)
+        check("read_on_init on: one catch-up note at the start of a session",
+              wait_for(lambda: len(fake8.frames) == 1)
+              and not wait_for(lambda: len(fake8.frames) > 1, timeout=1.0),
+              str(len(fake8.frames)))
+        note = fake8.frames[0][1]["message"]["content"] if fake8.frames else ""
+        check("it names the channels to read, and carries no brief and no "
+              "message",
+              "read_channel" in note and "#ops" in note
+              and "You are a2a agent" not in note and fake8.ids(
+                  fake8.frames[0][1]) == [], note[:200])
+        check("and the stream is claimed", wait_for(
+            lambda: broker.streams > sb), str(broker.streams))
+        c.close()
+        clients.remove(c)
+        sb = broker.streams
+        c = spawn("proj-catch-again", q8, fake8, extra=on_init)
+        wait_for(lambda: broker.streams > sb)
+        check("the same Qwen session starting a2a again (an MCP restart, a "
+              "resume) gets no second catch-up",
+              not wait_for(lambda: len(fake8.frames) > 1, timeout=1.5),
+              str(len(fake8.frames)))
+        logf = Path(c.status()["log_file"])
+        check("and the log says why",
+              "catch-up already asked in session s-c1" in logf.read_text(),
+              logf.read_text()[-600:])
+        c.close()
+        clients.remove(c)
+        fake8.session_id = "s-c2"
+        fake8.write_record(sessionId="s-c2")
+        c = spawn("proj-catch-new", q8, fake8, extra=on_init)
+        check("a new Qwen session (/clear, /new) gets its own catch-up",
+              wait_for(lambda: len(fake8.frames) == 2)
+              and fake8.frames[1][1]["toSessionId"] == "s-c2",
+              str(len(fake8.frames)))
+        try:
+            done = json.loads((q8 / "a2a-catchup.json").read_text())
+        except Exception:
+            done = {}
+        check("both sessions are recorded in QWEN_HOME",
+              {"s-c1", "s-c2"} <= set(done), str(done))
+        c.close()
+        clients.remove(c)
+
+        # --- 15. a taken id: never a turn, said on the next tool result ------
+        q9 = root / "q9"
+        fake9 = FakeQwen(q9, me)
+        fakes.append(fake9)
+        broker.me_extra = {"this_agent": {"agent_id": "proj-coll",
+                                          "client": "other", "bound": True,
+                                          "bound_to_me": True},
+                           "refused": "belongs to another client"}
+        sb = broker.streams
+        c = spawn("proj-coll", q9, fake9, extra=on_init)
+        wait_for(lambda: broker.streams > sb)
+        check("a collision sends no turn, even with read_on_init on",
+              not wait_for(lambda: len(fake9.frames) > 0, timeout=1.5),
+              str(fake9.frames[:1]))
+        first = c.call_all("whoami")
+        check("the next a2a tool result carries the notice as a second "
+              "block, offering the new agent, its own answer first",
+              len(first) == 2 and '"registered": true' in first[0]
+              and "already used by another client" in first[1]
+              and '"proj-coll-qwen"' in first[1], str(first)[:400])
+        check("once: the result after it is the tool's answer alone",
+              len(c.call_all("whoami")) == 1)
+        cl = next(x for x in c.status()["checks"] if x["check"] == "client")
+        check("and the doctor still says it",
+              cl["ok"] is False and "already used by another client"
+              in (cl["do"] or ""), str(cl))
+        broker.me_extra = {}
+        c.close()
+        clients.remove(c)
+
+        # --- 16. the brake: a burst of turns waits and goes merged -----------
+        q10 = root / "q10"
+        fake10 = FakeQwen(q10, me)
+        fakes.append(fake10)
+        sb = broker.streams
+        c = spawn("proj-brake", q10, fake10, extra={
+            "A2A_QWEN_BRAKE": "2", "A2A_QWEN_BRAKE_WINDOW": "6"})
+        wait_for(lambda: broker.streams > sb)
+        broker.push(msg("b1"))
+        wait_for(lambda: "b1" in broker.acked)
+        broker.push(msg("b2"))
+        check("brake: two turns go as usual",
+              wait_for(lambda: "b2" in broker.acked)
+              and len(fake10.frames) == 2, str(len(fake10.frames)))
+        broker.push(msg("b3"))
+        check("a third within the window is held back, not sent",
+              not wait_for(lambda: len(fake10.frames) > 2, timeout=1.5),
+              str(len(fake10.frames)))
+        broker.push(msg("b4"))
+        time.sleep(0.3)
+        st = c.status()
+        check("and the doctor says the brake is holding",
+              st["push"]["brake"]["holding"] is True
+              and st["push"]["brake"]["times"] == 1
+              and st["push"]["waiting"] == 2, str(st["push"]))
+        check("held messages are not acked while they wait",
+              "b3" not in broker.acked and "b4" not in broker.acked,
+              str(broker.acked))
+        check("when the window allows, they go as ONE frame, in order",
+              wait_for(lambda: len(fake10.frames) == 3, timeout=10)
+              and fake10.ids(fake10.frames[2][1]) == ["b3", "b4"],
+              str([fake10.ids(x) for _, x in fake10.frames]))
+        check("and both are acked",
+              wait_for(lambda: {"b3", "b4"} <= set(broker.acked)),
+              str(broker.acked))
+        logged = Path(st["log_file"]).read_text()
+        check("the log says when the brake held and let go",
+              "brake: 2 turns in 6s" in logged and "brake released" in logged,
+              logged[-800:])
+        c.close()
+        clients.remove(c)
+
+        # --- 17. Qwen's input file: user messages, which Esc cancels --------
+        # The qwen here is this test process; it "started" long before the
+        # installer's note (since: 1970), so the setting is in effect.
+        setting = ('{\n  // set by the a2a installer\n  "dualOutput": '
+                   '{"inputFile": ".qwen/a2a-input.jsonl"}\n}\n')
+        q11 = root / "q11"
+        fake11 = FakeQwen(q11, me)
+        fakes.append(fake11)
+        (q11 / "settings.json").write_text(setting)
+        (q11 / "a2a-input.json").write_text(json.dumps(
+            {"value": ".qwen/a2a-input.jsonl", "since": 1}))
+        sb = broker.streams
+        c = spawn("proj-file", q11, fake11, extra={
+            "A2A_QWEN_INPUT_SETTLE": "0", "A2A_QWEN_INPUT_IDLE": "3"})
+        wait_for(lambda: broker.streams > sb)
+        # As the client names it: its cwd, symlinks resolved (/var on macOS
+        # is /private/var).
+        inp = (Path(os.path.realpath(root / "proj-file")) / ".qwen"
+               / "a2a-input.jsonl")
+
+        def lines():
+            if not inp.exists():
+                return []
+            return [json.loads(x) for x in inp.read_text().splitlines()
+                    if x.strip()]
+        broker.push(msg("f1", "by file"))
+        got = lines() if wait_for(lambda: len(lines()) == 1) else lines()
+        check("input file: the message is one submit line in the project's "
+              ".qwen/a2a-input.jsonl, the envelope alone",
+              len(got) == 1 and got[0].get("type") == "submit"
+              and got[0]["text"].startswith('<channel source="a2a"')
+              and 'id="f1"' in got[0]["text"], str(got)[:300])
+        check("and nothing goes through the inbox", fake11.frames == [],
+              str(fake11.frames[:1]))
+        check("acked once written: there is no receipt to wait for",
+              wait_for(lambda: "f1" in broker.acked), str(broker.acked))
+        check("the file is private (0600)",
+              inp.exists() and inp.stat().st_mode & 0o777 == 0o600)
+        broker.push(msg("f2"))
+        broker.push(msg("f3"))
+        check("a burst is ONE line, headed with how many",
+              wait_for(lambda: len(lines()) == 2)
+              and lines()[1]["text"].startswith(
+                  "[a2a] 2 messages arrived while you were working:")
+              and wait_for(lambda: {"f2", "f3"} <= set(broker.acked)),
+              str(lines())[:300])
+        st = c.status()
+        check("doctor: route input_file, and push_host ok naming the file",
+              st["push"]["route"] == "input_file"
+              and st["push"]["input_file"] == str(inp)
+              and push_host(st)["ok"] is True
+              and "input file" in (push_host(st)["detail"] or ""),
+              str(st["push"]))
+        check("emptied once nothing was written for a while, so message "
+              "bodies do not stay on disk",
+              wait_for(lambda: inp.stat().st_size == 0, timeout=8),
+              str(inp.stat().st_size))
+        logged = Path(st["log_file"]).read_text()
+        check("the log says the route and every line written",
+              "delivering through Qwen's input file" in logged
+              and f"written to {inp}: 1 message(s) [f1]" in logged, logged[-800:])
+        c.close()
+        clients.remove(c)
+
+        # --- 18. set after this qwen started: the inbox, and the doctor says
+        # restart -------------------------------------------------------------
+        q12 = root / "q12"
+        fake12 = FakeQwen(q12, me)
+        fakes.append(fake12)
+        (q12 / "settings.json").write_text(setting)
+        (q12 / "a2a-input.json").write_text(json.dumps(
+            {"value": ".qwen/a2a-input.jsonl", "since": time.time()}))
+        sb = broker.streams
+        c = spawn("proj-late", q12, fake12, extra={
+            "A2A_QWEN_INPUT_SETTLE": "0"})
+        wait_for(lambda: broker.streams > sb)
+        broker.push(msg("l1"))
+        check("a qwen started before the setting does not watch the file: "
+              "the message goes through the inbox, nothing is written",
+              wait_for(lambda: len(fake12.frames) == 1)
+              and not (root / "proj-late" / ".qwen").exists()
+              and wait_for(lambda: "l1" in broker.acked),
+              str(fake12.frames[:1]))
+        st = c.status()
+        check("doctor: route inbox, saying to restart qwen",
+              st["push"]["route"] == "inbox"
+              and "restart qwen" in (st["push"]["route_note"] or "")
+              and "restart qwen" in (push_host(st)["detail"] or ""),
+              str(st["push"]))
         c.close()
         clients.remove(c)
     finally:

@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +65,18 @@ QWEN_CONTROLLER = QWEN_HOME / "a2a-controller.json"
 # The npm release has the session inbox a2a delivers through; the native
 # "1.0 Preview" has none (and no extensions).
 QWEN_NPM = "npm install -g @qwen-code/qwen-code"
+# Qwen asks before every MCP tool call unless its user settings allow it
+# (settings.permissions.allow; `mcp__a2a__*` is every tool of the server
+# named a2a). Offered, never assumed: y/N, after the install.
+QWEN_SETTINGS = QWEN_HOME / "settings.json"
+QWEN_ALLOW = "mcp__a2a__*"
+# Qwen's remote-input file. A2a writes its messages there when the running
+# qwen watches it: they arrive as user messages, which Esc cancels for good
+# (a peer turn from the inbox is run again). Relative, so each qwen watches
+# the file in its own project. The note records when it was set: a qwen
+# started before that does not watch it.
+QWEN_INPUT = ".qwen/a2a-input.jsonl"
+QWEN_INPUT_MARK = QWEN_HOME / "a2a-input.json"
 
 # Hermes counts a directory as a profile only when it holds one of these.
 # A bare directory is ignored by `profile list`, by gateways and by -p, so it
@@ -585,9 +598,10 @@ class PlainUI:
         self.say("", title, *lines)
         return self.yes_no(prompt)
 
-    def yes_no(self, prompt):
-        ans = self._line(f"{prompt} [Y/n] ").strip().lower()
-        return ans in ("", "y", "yes")
+    def yes_no(self, prompt, default=True):
+        ans = self._line(f"{prompt} {'[Y/n]' if default else '[y/N]'} "
+                         ).strip().lower()
+        return default if ans == "" else ans in ("y", "yes")
 
     def close(self):
         pass
@@ -1114,6 +1128,179 @@ def _mode_of(path, default=0o644):
         return default
 
 
+# --- Qwen Code: the allow rule for a2a's tools ---------------------------------
+# Qwen 0.29.5 asks before every MCP tool call, and an approval rejected (Esc)
+# inside a turn an a2a message started cancels that turn — which Qwen then
+# runs again, from the front of its queue, with no limit. The installer
+# OFFERS to add one rule, QWEN_ALLOW, to permissions.allow in Qwen's user
+# settings, and adds nothing else. The file may hold provider keys: only its
+# path is ever shown, and every other byte is kept.
+#
+# Qwen reads it as strip-json-comments, then strict JSON.parse
+# (loadSettings): comments are fine, a trailing comma is not — so the check
+# here is that strict reading, never the laxer one OpenCode's needs.
+
+def _qwen_load(text):
+    """settings.json as Qwen reads it. ValueError when Qwen could not."""
+    toks = _jsonc_tokens(text)
+    if not toks:
+        raise ValueError("empty")
+    return json.loads(" ".join(text[s:e] for s, e in toks))
+
+
+def _qwen_allows(cfg):
+    """Whether these settings already let a2a's tools run without asking:
+    a rule for the whole server, in either list Qwen merges into `allow`."""
+    if not isinstance(cfg, dict):
+        return False
+    lists = [(cfg.get("permissions") or {}).get("allow")
+             if isinstance(cfg.get("permissions"), dict) else None,
+             (cfg.get("tools") or {}).get("allowed")
+             if isinstance(cfg.get("tools"), dict) else None]
+    return any(isinstance(rules, list)
+               and any(r in (QWEN_ALLOW, "mcp__a2a") for r in rules)
+               for rules in lists)
+
+
+def _jsonc_member(text, toks, opener, key, kind):
+    """The token index of the opener (`{` or `[`, per `kind`) of the LAST
+    member `key` directly inside the object opened at toks[opener], or None.
+    A repeated key keeps its last value, so the last one is the live one."""
+    found, depth = None, 0
+    for k in range(opener + 1, len(toks)):
+        tok = text[toks[k][0]:toks[k][1]]
+        if (depth == 0 and tok.startswith('"') and k + 2 < len(toks)
+                and text[toks[k + 1][0]] == ":"
+                and text[toks[k + 2][0]] == kind
+                and json.loads(tok) == key):
+            found = k + 2
+        if tok in "{[":
+            depth += 1
+        elif tok in "}]":
+            if depth == 0:
+                break
+            depth -= 1
+    return found
+
+
+def _jsonc_insert_first(text, toks, at, item):
+    """`text` with `item` inserted as the first entry of the container opened
+    at toks[at], laid out like the entry it goes before."""
+    open_end = toks[at][1]
+    nxt = toks[at + 1][0]
+    nl = "\r\n" if "\r\n" in text else "\n"
+    if text[nxt] in "}]":                     # an empty container
+        insert = item
+    else:
+        line = text.rfind("\n", 0, nxt) + 1
+        indent = text[line:nxt]
+        if line > open_end and not indent.strip(" \t"):
+            insert = nl + indent + item + ","
+        else:
+            insert = item + ", "
+    return text[:open_end] + insert + text[open_end:]
+
+
+def _with_qwen_allow(text):
+    """`text` with QWEN_ALLOW first in permissions.allow and every other byte
+    kept, or None when a2a's tools are allowed already. ValueError when it is
+    not settings Qwen would load, or the edit does not hold."""
+    rule = json.dumps(QWEN_ALLOW)
+    if not text.strip(" \t\r\n﻿"):
+        return '{\n  "permissions": {\n    "allow": [%s]\n  }\n}\n' % rule
+    before = _qwen_load(text)
+    if not isinstance(before, dict):
+        raise ValueError("not an object")
+    if _qwen_allows(before):
+        return None
+    perm = before.get("permissions")
+    if perm is not None and not isinstance(perm, dict):
+        raise ValueError("permissions is not an object")
+    allow = (perm or {}).get("allow")
+    if allow is not None and not isinstance(allow, list):
+        raise ValueError("permissions.allow is not a list")
+    toks = _jsonc_tokens(text)
+    if text[toks[0][0]] != "{":
+        raise ValueError("not an object")
+    p = _jsonc_member(text, toks, 0, "permissions", "{")
+    a = _jsonc_member(text, toks, p, "allow", "[") if p is not None else None
+    if a is not None:
+        out = _jsonc_insert_first(text, toks, a, rule)
+    elif p is not None:
+        out = _jsonc_insert_first(text, toks, p, f'"allow": [{rule}]')
+    else:
+        out = _jsonc_insert_first(text, toks, 0,
+                                  f'"permissions": {{ "allow": [{rule}] }}')
+    after = _qwen_load(out)
+    want = dict(before)
+    want["permissions"] = dict(perm or {}, allow=[QWEN_ALLOW] + (allow or []))
+    if after != want:
+        raise ValueError("the edit did not hold")
+    return out
+
+
+def _qwen_input_of(cfg):
+    dual = cfg.get("dualOutput") if isinstance(cfg, dict) else None
+    value = dual.get("inputFile") if isinstance(dual, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _with_qwen_input(text):
+    """`text` with dualOutput.inputFile = QWEN_INPUT and every other byte
+    kept, or None when an input file is set already (yours wins). ValueError
+    when it is not settings Qwen would load, or the edit does not hold."""
+    member = f'"inputFile": {json.dumps(QWEN_INPUT)}'
+    if not text.strip(" \t\r\n﻿"):
+        return '{\n  "dualOutput": {\n    %s\n  }\n}\n' % member
+    before = _qwen_load(text)
+    if not isinstance(before, dict):
+        raise ValueError("not an object")
+    if _qwen_input_of(before):
+        return None
+    dual = before.get("dualOutput")
+    if dual is not None and not isinstance(dual, dict):
+        raise ValueError("dualOutput is not an object")
+    toks = _jsonc_tokens(text)
+    if text[toks[0][0]] != "{":
+        raise ValueError("not an object")
+    d = _jsonc_member(text, toks, 0, "dualOutput", "{")
+    out = (_jsonc_insert_first(text, toks, d, member) if d is not None else
+           _jsonc_insert_first(text, toks, 0,
+                               f'"dualOutput": {{ {member} }}'))
+    after = _qwen_load(out)
+    want = dict(before)
+    want["dualOutput"] = dict(dual or {}, inputFile=QWEN_INPUT)
+    if after != want:
+        raise ValueError("the edit did not hold")
+    return out
+
+
+def qwen_input_setting():
+    """As qwen_allow_setting(), for dualOutput.inputFile."""
+    path = QWEN_SETTINGS
+    try:
+        new = _with_qwen_input(path.read_bytes().decode("utf-8")
+                               if path.is_file() else "")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return path, None
+    return None if new is None else (path, new.encode("utf-8"))
+
+
+def qwen_allow_setting():
+    """What the rule needs: (path, bytes) to write; (path, None) when the
+    file cannot be edited safely (a step says so); None when there is
+    nothing to do — a2a's tools are allowed already."""
+    path = QWEN_SETTINGS
+    try:
+        # Bytes, decoded: read_text() would turn CRLF into LF and the write
+        # would then change every line ending in the file.
+        new = _with_qwen_allow(path.read_bytes().decode("utf-8")
+                               if path.is_file() else "")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return path, None
+    return None if new is None else (path, new.encode("utf-8"))
+
+
 _gateway_chats = []
 
 
@@ -1495,7 +1682,8 @@ def run_setup(say, cmds, use_tty):
     return failed
 
 
-def next_steps(targets, pending, hermes_touched, failed=(), claude=None):
+def next_steps(targets, pending, hermes_touched, failed=(), claude=None,
+               qwen_rule=None, qwen_input=None):
     """What is left for the person: (needs, todo), each [[line, ...]].
 
     `needs` is only what keeps a2a from working until the person acts: a
@@ -1568,6 +1756,33 @@ def next_steps(targets, pending, hermes_touched, failed=(), claude=None):
             # Qwen starts an extension's MCP server once, at session start.
             steps.append(["Qwen Code: restart your running qwen sessions, so "
                           "they load the new a2a."])
+        if qwen_rule in ("declined", "unreadable", "unwritten"):
+            why = ("" if qwen_rule == "declined" else
+                   f"a2a could not add {QWEN_ALLOW} to {tilde(QWEN_SETTINGS)} "
+                   + ("(Qwen could not read the file as it is), "
+                      if qwen_rule == "unreadable" else
+                      "(it could not be written), "))
+            steps.append([f"Qwen Code: {why}a2a's tools ask before every "
+                          "call. When one asks during a turn an a2a message "
+                          "started, answer it instead of pressing Esc: Qwen "
+                          "runs a cancelled a2a turn again. To stop the "
+                          f"asking, add {QWEN_ALLOW} in qwen's /permissions, "
+                          "or run this installer again."])
+        if qwen_input == "added":
+            steps.append(["Qwen Code: restart your qwen sessions, so they "
+                          "read the input file — then Esc cancels an a2a "
+                          "turn for good."])
+        elif qwen_input in ("declined", "unreadable", "unwritten"):
+            why = ("" if qwen_input == "declined" else
+                   f"a2a could not set dualOutput.inputFile in "
+                   f"{tilde(QWEN_SETTINGS)} "
+                   + ("(Qwen could not read the file as it is). "
+                      if qwen_input == "unreadable" else
+                      "(it could not be written). "))
+            steps.append([f"Qwen Code: {why}A turn started by an a2a message "
+                          "cannot be cancelled — Qwen runs it again — so let "
+                          "it finish. Run this installer again to change "
+                          "that."])
     off = [NAMES[k] for k in ("opencode", "pi", "codex", "kilocode", "dsh",
                               "antigravity", "qwen")
            if k in first]
@@ -1803,12 +2018,68 @@ def main():
         else:
             say("  Not run; they are under Needs you.")
             pending = list(cmds)
+    qwen_rule = qwen_input = None
+    if any(t.key == "qwen" for t in targets) \
+            and qwen_has_inbox(qwen_version()) is not False:
+        want = qwen_input_setting()
+        if want and want[1] is None:
+            qwen_input = "unreadable"
+        elif want:
+            path, data = want
+            say("", "Qwen Code runs an a2a turn again when you cancel it "
+                    "(Esc), unless a2a can hand it over as a typed message, "
+                    "through Qwen's input file.",
+                f"  This sets dualOutput.inputFile to {QWEN_INPUT} in "
+                f"{tilde(path)}; nothing else in the file changes.")
+            try:
+                yes = plain.yes_no("Let Esc cancel a2a turns in Qwen Code?")
+            except Cancelled:
+                yes = False
+            if yes:
+                try:
+                    write_file(path, data, _mode_of(path, 0o600))
+                    write_file(QWEN_INPUT_MARK, (json.dumps(
+                        {"value": QWEN_INPUT, "since": time.time()})
+                        + "\n").encode(), 0o600)
+                    qwen_input = "added"
+                    say(f"  {G.check} set dualOutput.inputFile in "
+                        f"{tilde(path)}")
+                except OSError:
+                    qwen_input = "unwritten"
+            else:
+                qwen_input = "declined"
+        want = qwen_allow_setting()
+        if want and want[1] is None:
+            qwen_rule = "unreadable"
+        elif want:
+            path, data = want
+            say("", "Qwen Code asks before every a2a tool call. Rejecting "
+                    "one (Esc) during a turn an a2a message started cancels "
+                    "that turn, and Qwen runs it again.",
+                f"  Let a2a's tools run without asking? This adds "
+                f"{QWEN_ALLOW} to permissions.allow in {tilde(path)}; "
+                "nothing else in the file changes.")
+            try:
+                yes = plain.yes_no("Allow a2a's tools in Qwen Code?",
+                                   default=False)
+            except Cancelled:
+                yes = False
+            if yes:
+                try:
+                    write_file(path, data, _mode_of(path, 0o600))
+                    qwen_rule = "added"
+                    say(f"  {G.check} added {QWEN_ALLOW} to {tilde(path)}")
+                except OSError:
+                    qwen_rule = "unwritten"
+            else:
+                qwen_rule = "declined"
     hermes_touched = any(t.key == "hermes" and not t.same
                          for t in targets) or any(
         argv[0] == "hermes" for _, _, argv in cmds)
 
     needs, todo = next_steps(targets, pending, hermes_touched, failed,
-                             claude_state())
+                             claude_state(), qwen_rule=qwen_rule,
+                             qwen_input=qwen_input)
     if broken:
         needs.insert(0, ["Could not write " + "; ".join(unwritten)
                          + ". Run the installer again."])

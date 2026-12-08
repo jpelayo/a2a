@@ -54,6 +54,25 @@ ONE TURN PER FRAME. Qwen hands its model one peer message per turn and never
 merges them, and it does not say whether a turn is running. So messages that
 arrive close together are gathered for a few seconds and go as one frame.
 
+A TURN QWEN HAS TAKEN CANNOT BE TAKEN BACK. Qwen 0.29.5 puts a peer turn that
+is cancelled (Esc, Ctrl+C), errors or is blocked back at the FRONT of its
+queue, with no limit, and runs it again (useQueuedSubmissionDrain:
+onDeliveryFailed -> restorePeerMessage). So a frame must never be worth
+cancelling:
+  - no frame without a broker message in it, except the opt-in catch-up
+    (read_on_init, off by default here), once per Qwen session id — never
+    again on an MCP restart or a resume;
+  - no brief inside a frame: it is the MCP server's instructions, and the
+    reply of enable_a2a_here when a2a is turned on later;
+  - a taken id (collision) is never a turn: it rides on the next a2a tool
+    result, once, and in the doctor;
+  - a brake: at most BRAKE_N turns per BRAKE_S seconds; anything over waits,
+    unacked, and goes merged into the next frame.
+And where it can, a2a does not use the inbox at all: a qwen that watches a
+remote-input file (dualOutput.inputFile, which the installer offers to set,
+or --input-file) gets each batch as a USER message there, which Esc cancels
+for good. See "THE INPUT FILE".
+
 OFF UNTIL THE PROJECT SAYS SO. An extension is loaded in every session in
 every directory, so <project>/.a2a.json holding {"enabled_qwen": true} is
 what turns it on — the same file the other clients read, one key per client.
@@ -129,7 +148,14 @@ STREAM_READ_TIMEOUT = float(os.environ.get("A2A_STREAM_TIMEOUT") or 30)
 RECONNECT_S = 5.0
 UNREGISTERED_S = 30.0
 CATCHUP_DEFAULT = 10
-READ_ON_INIT_DEFAULT = True
+# Off, as in Claude Code: the MCP instructions brief the session, and a turn
+# with no message in it is one Qwen re-runs whenever it is cancelled.
+READ_ON_INIT_DEFAULT = False
+# The session ids that had their catch-up, so it is asked once per Qwen
+# session — not on every start of this server (Qwen restarts it on a resume,
+# a settings change, /mcp). {sessionId: epoch}, the newest CATCHUP_KEPT.
+CATCHUP_FILE = QWEN_HOME / "a2a-catchup.json"
+CATCHUP_KEPT = 200
 
 # Gathering: a frame goes once no message has arrived for GATHER_S, or once
 # the first one has waited GATHER_MAX_S. At most BATCH_MAX messages or
@@ -147,6 +173,28 @@ RESEND_MAX = 2
 # Turned away (`dropped`) or run out (`expired`): back in the queue after
 # this long, folded into one frame with whatever else waits.
 RETRY_S = float(os.environ.get("A2A_QWEN_RETRY") or 10)
+# The brake: at most BRAKE_N turns in any BRAKE_S seconds. A turn is a frame
+# the session took (`delivered`) or may still take (no receipt yet); a frame
+# turned away (dropped, misaddressed, refused) started none. Over it, what
+# arrives waits in the queue — unacked on the broker — and goes as one
+# merged frame when the window allows. Far above any real conversation; it
+# is there so that a fault of ours can never become a flood of turns.
+BRAKE_N = int(os.environ.get("A2A_QWEN_BRAKE") or 6)
+BRAKE_S = float(os.environ.get("A2A_QWEN_BRAKE_WINDOW") or 60)
+# Qwen's remote-input file (see "THE INPUT FILE" below). The installer sets
+# dualOutput.inputFile to INPUT_DEFAULT — relative, so each qwen watches the
+# file in its own project — and notes when in INPUT_MARK. A qwen reads the
+# setting only when it starts, so one started before that keeps the inbox.
+INPUT_DEFAULT = ".qwen/a2a-input.jsonl"
+INPUT_MARK = QWEN_HOME / "a2a-input.json"
+# Nothing is written in a qwen's first INPUT_SETTLE_S seconds: its watcher
+# starts reading at the file's size when it is created, so a line written
+# before that would be skipped.
+INPUT_SETTLE_S = float(os.environ.get("A2A_QWEN_INPUT_SETTLE") or 5)
+# The file is emptied once nothing was written to it for INPUT_IDLE_S: Qwen
+# polls it every 0.5 s, so by then every line has been read, and message
+# bodies do not sit on disk.
+INPUT_IDLE_S = float(os.environ.get("A2A_QWEN_INPUT_IDLE") or 30)
 # How far up the process tree the session may be: our parent is qwen itself;
 # one more level covers a launcher between them.
 SESSION_DEPTH = 2
@@ -695,6 +743,171 @@ def credential(rec):
     return "none", ""
 
 
+# --- THE INPUT FILE: messages Esc can cancel -----------------------------------
+# A frame into the session inbox becomes a PEER turn, and Qwen (0.29.5 and
+# 0.29.6) re-runs a peer turn that is cancelled, with no limit and no key to
+# drop it. Qwen also watches a JSONL file for remote input (`--input-file`, or
+# settings dualOutput.inputFile; RemoteInputWatcher): each line
+# {"type":"submit","text":…} is added as a USER message — the same as typing
+# it. A cancelled user turn is not run again (the queue drain restores a user
+# message only when it could not be admitted), and a queued one can be pulled
+# back into the editor. So when this session's qwen watches such a file, a2a
+# writes there instead of to the inbox.
+#
+# What it costs: Qwen sends no receipt for these lines, so a batch counts as
+# delivered (and is acked) once its line is written whole. Two qwen sessions
+# in one project watch the same file, and both get every line.
+
+def _strip_comments(text):
+    """JSON with // and /* */ comments removed, as Qwen's settings loader
+    does (strip-json-comments) before its strict JSON.parse."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+        elif c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _input_setting():
+    """(value, since): dualOutput.inputFile as Qwen would merge it — the
+    project's .qwen/settings.json over the user's — and when it was set:
+    the installer's note for the user file when it names that value, else
+    the file's mtime (later than the truth when anything else rewrote the
+    file, which only ever errs towards the inbox)."""
+    for path in (Path(os.getcwd()) / ".qwen" / "settings.json",
+                 QWEN_HOME / "settings.json"):
+        try:
+            data = json.loads(_strip_comments(
+                path.read_text(encoding="utf-8-sig")))
+            since = path.stat().st_mtime
+        except Exception:
+            continue
+        dual = data.get("dualOutput") if isinstance(data, dict) else None
+        value = dual.get("inputFile") if isinstance(dual, dict) else None
+        if not (isinstance(value, str) and value.strip()):
+            continue
+        try:
+            mark = json.loads(INPUT_MARK.read_text())
+            if (path == QWEN_HOME / "settings.json"
+                    and mark.get("value") == value
+                    and isinstance(mark.get("since"), (int, float))):
+                since = float(mark["since"])
+        except Exception:
+            pass
+        return value, since
+    return None, None
+
+
+def _ps(pid, field):
+    try:
+        return subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)],
+                              capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except Exception:
+        return ""
+
+
+_qwen_proc = {"pid": None, "start": None, "args": ""}
+
+
+def _qwen_started(pid):
+    """(when qwen `pid` started, its command line). Read once per pid: an
+    elapsed time from ps ([[dd-]hh:]mm:ss), which every ps prints."""
+    if _qwen_proc["pid"] != pid:
+        m = re.match(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$", _ps(pid, "etime"))
+        start = None
+        if m:
+            d, h, mi, s = (int(x or 0) for x in m.groups())
+            start = time.time() - (((d * 24 + h) * 60 + mi) * 60 + s)
+        _qwen_proc.update(pid=pid, start=start, args=_ps(pid, "args"))
+    return _qwen_proc["start"], _qwen_proc["args"]
+
+
+def input_route(rec):
+    """Whether this session's qwen watches an input file a2a may write to:
+    {"path": Path or None, "ready": bool, "why": str}. `why` says why a set
+    file is not used (this qwen started before it was set)."""
+    out = {"path": None, "ready": False, "why": ""}
+    pid = rec.get("pid") if isinstance(rec, dict) else None
+    if not isinstance(pid, int) or pid <= 1:
+        return out
+    start, args = _qwen_started(pid)
+    m = re.search(r"--input-file(?:=|\s+)(\S+)", args or "")
+    if m:
+        value, since = m.group(1), None      # given at launch: in effect
+    else:
+        value, since = _input_setting()
+        if not value:
+            return out
+        if start is None or since >= start:
+            out["why"] = (f"Qwen's input file is set ({value}), but this "
+                          "qwen started before it was, so a2a turns come "
+                          "through the inbox, which Esc cannot cancel: "
+                          "restart qwen")
+            return out
+    p = Path(value)
+    out["path"] = p if p.is_absolute() else Path(os.getcwd()) / p
+    out["ready"] = start is None or time.time() - start >= INPUT_SETTLE_S
+    return out
+
+
+_input = {"path": None, "last": 0.0}
+
+
+def write_input(path, text):
+    """Append one submit line, whole. Raises on any failure, so nothing is
+    counted as delivered that was not written."""
+    data = (json.dumps({"type": "submit", "text": text}, ensure_ascii=False)
+            + "\n").encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
+    _input.update(path=path, last=time.time())
+
+
+def tidy_input(now, path=None):
+    """Empty the input file once nothing was written for INPUT_IDLE_S — Qwen
+    has read every line by then — so message bodies do not stay on disk.
+    Qwen's watcher sees the file shrink and starts again from its top."""
+    path = path or _input["path"]
+    if path is None:
+        return
+    try:
+        st = path.stat()
+        last = max(_input["last"], st.st_mtime)
+        if st.st_size and now - last > INPUT_IDLE_S:
+            os.truncate(path, 0)
+            if path == _input["path"]:
+                _input["last"] = 0.0
+    except OSError:
+        pass
+
+
 # --- our own inbox: where the receipts come back -------------------------------
 # A receipt is a connection TO US, never an answer on the connection we wrote
 # on (protocol §2, §5). So this client binds a socket of its own, in a private
@@ -848,13 +1061,20 @@ _seen = set()            # ids acked here, so a replay is not doubled
 _to_ack = set()          # delivered, not yet confirmed to the broker
 _ack_lock = threading.Lock()
 _state = {"connected": False, "delivered": 0, "last": "", "error": "",
-          "last_line": 0.0, "briefed": False, "refused": False,
-          "token": None, "no_receipt": 0}
+          "last_line": 0.0, "refused": False, "token": None,
+          "no_receipt": 0,
+          # The brief went as the MCP instructions (initialize, project on).
+          "instructed": False,
+          # A collision notice waiting for the next a2a tool result, and the
+          # last one shown there (so it is shown once, not per pump restart).
+          "notice": "", "notice_shown": "",
+          # The brake: on now, and how many times it has held frames back.
+          "brake_on": False, "braked": 0}
 # Set by the doctor (a2a_channel_status fix=true) for a connected but silent
 # stream; read on the stream's next line, and cleared whenever a connection
 # opens, so a request made before a reconnect never cuts the next one. NOT
 # _enabled: that is the human's switch, and toggling it would re-run
-# catch_up(), which sends a turn.
+# catch_up().
 _reconnect = threading.Event()
 
 # What waits to be handed over. One lock for all of it; _wake rings the
@@ -867,6 +1087,7 @@ _retry: list = []        # [(due time, [items])]
 _frames: dict = {}       # msgId -> frame record, see _new_frame
 _receipts: dict = {}     # status -> count, this session
 _gather = {"first": 0.0, "last": 0.0}
+_turns: list = []        # when the session took a frame (`delivered`)
 FRAMES_KEPT = 200        # settled frames remembered for late receipts
 
 
@@ -930,12 +1151,61 @@ def _transmit(f):
     f["tries"] += 1
     f["to"] = rec.get("sessionId")
     _state["error"] = ""
+    # One line per frame, so the log alone says what went into the session.
+    # A resend is logged where it is decided (courier_tick).
+    if f["tries"] == 1:
+        log(f"frame {f['id'][:8]} sent to {(f['to'] or '?')[:8]}: "
+            + (f"{len(f['items'])} message(s) "
+               f"[{', '.join(i[0] for i in f['items'][:5])}"
+               f"{', …' if len(f['items']) > 5 else ''}]"
+               if f["items"] else "a note")
+            + f", {len(f['text'])} chars")
+    return True
+
+
+def _by_file(route, items, text):
+    """Hand `items` (and `text`) to the session through its input file: True
+    once the line is written, and the messages are then acked — there is no
+    receipt to wait for. False if it could not be written (nothing acked)."""
+    try:
+        write_input(route["path"], text)
+    except Exception as e:
+        _state["error"] = f"could not write Qwen's input file: {e!r}"
+        log(f"input file {route['path']} not written: {e!r}")
+        return False
+    _state["error"] = ""
+    log(f"written to {route['path']}: "
+        + (f"{len(items)} message(s) [{', '.join(i[0] for i in items[:5])}"
+           f"{', …' if len(items) > 5 else ''}]" if items else "a note")
+        + f", {len(text)} chars")
+    now = time.time()
+    with _mx:
+        _turns.append(now)
+        for mid, _, _ in items:
+            _queued.discard(mid)
+    if items:
+        with _ack_lock:
+            for mid, _, _ in items:
+                _seen.add(mid)
+                _to_ack.add(mid)
+        _state["delivered"] += len(items)
+        _state["last"] = items[-1][2]
+        flush_acks()
     return True
 
 
 def say(text):
-    """Send one note that carries no broker message (the catch-up, the
-    collision notice). Its receipts are counted and otherwise ignored."""
+    """Send one note that carries no broker message — only the opt-in
+    catch-up, once per session (see catch_up). Through the input file when
+    the session has one; else a frame, whose receipts are counted and
+    otherwise ignored."""
+    route = input_route(session_record())
+    end = time.time() + INPUT_SETTLE_S + 1
+    while route["path"] and not route["ready"] and time.time() < end:
+        time.sleep(0.5)                  # this qwen has only just started
+        route = input_route(session_record())
+    if route["path"]:
+        return route["ready"] and _by_file(route, [], text)
     f = _new_frame([], text)
     with _mx:
         _frames[f["id"]] = f
@@ -989,10 +1259,21 @@ def _apply(mid, status, r):
     with _mx:
         f = _frames.get(mid)
         if f is None or status not in _MOVES.get(f["status"], ()):
-            return                     # noise, a repeat, or a new status
+            # Noise, a repeat, or a new status: logged, never acted on.
+            log(f"receipt {status} for frame {str(mid)[:8]} ignored ("
+                + ("unknown frame" if f is None else f"already {f['status']}")
+                + ")")
+            return
         was = f["status"]
         _receipts[status] = _receipts.get(status, 0) + 1
         items = f["items"]
+        if status == "delivered":
+            _turns.append(time.time())
+        # Under the lock, so a receipt and its repeat cannot both pass the
+        # check above; log() takes only its own lock.
+        log(f"receipt {status} for frame {mid[:8]} ("
+            + (f"{len(items)} message(s)" if items else "a note")
+            + (f", was {was}" if was != "pending" else "") + ")")
         if status == "held":
             f["status"] = "held"
         else:
@@ -1091,6 +1372,28 @@ def _take():
     return part
 
 
+def _braked(now):
+    """True while the brake holds frames back (lock held): BRAKE_N turns in
+    the last BRAKE_S seconds — frames the session took, plus frames still
+    waiting for a receipt, which it may take. Said in the log when it starts
+    holding and when it lets go, and counted for the doctor."""
+    _turns[:] = [t for t in _turns if now - t < BRAKE_S]
+    busy = len(_turns) + sum(1 for f in _frames.values()
+                             if f["status"] == "pending")
+    if busy >= BRAKE_N:
+        if not _state["brake_on"]:
+            _state["brake_on"] = True
+            _state["braked"] += 1
+            log(f"brake: {busy} turns in {BRAKE_S:.0f}s (limit {BRAKE_N}); "
+                f"holding {len(_queue)} message(s) back, unacked, to go as "
+                "one frame")
+        return True
+    if _state["brake_on"]:
+        _state["brake_on"] = False
+        log(f"brake released; {len(_queue)} message(s) go as one frame")
+    return False
+
+
 def courier_tick():
     now = time.time()
     if not _enabled.is_set():
@@ -1119,23 +1422,35 @@ def courier_tick():
         _state["no_receipt"] += len(f["items"])
         log(f"no receipt for frame {f['id']} after {f['tries']} sends; "
             f"its {len(f['items'])} message(s) stay unacked on the broker")
-    if _state["refused"]:
-        return
+    tidy_input(now)
     with _mx:
         if not _queue:
             return
         first, last = _gather["first"] or now, _gather["last"] or 0.0
         if now - last < GATHER_S and now - first < GATHER_MAX_S:
             return
+    # Outside the lock: it reads files and may ask ps once.
+    route = input_route(session_record())
+    if route["path"] and not route["ready"]:
+        return                           # this qwen has only just started
+    if _state["refused"] and not route["path"]:
+        return
+    with _mx:
+        if not _queue or _braked(now):
+            return
         part = _take()
+    # Only the messages: the brief is the MCP instructions (see handle), and
+    # every turn should be one worth having.
     text = batch_text([t for _, t, _ in part])
-    if not _state["briefed"]:
-        text = BRIEF + "\n\n" + text
+    if route["path"]:
+        if not _by_file(route, part, text):
+            with _mx:
+                _queue[:0] = part
+        return
     f = _new_frame(part, text)
     with _mx:
         _frames[f["id"]] = f
     if _transmit(f):
-        _state["briefed"] = True
         return
     with _mx:
         _frames.pop(f["id"], None)
@@ -1154,24 +1469,63 @@ def courier():
             log(f"courier error: {e!r}")
 
 
+def _caught_up():
+    try:
+        data = json.loads(CATCHUP_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _mark_caught_up(sid):
+    """Record that session `sid` had its catch-up. Best effort: a failure
+    means at worst one more catch-up, never a lost message."""
+    data = _caught_up()
+    data[sid] = time.time()
+    keep = sorted(data.items(), key=lambda kv: kv[1]
+                  if isinstance(kv[1], (int, float)) else 0)[-CATCHUP_KEPT:]
+    try:
+        CATCHUP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CATCHUP_FILE.with_name(
+            f".{CATCHUP_FILE.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(dict(keep), indent=2) + "\n")
+        os.replace(tmp, CATCHUP_FILE)
+    except Exception as e:
+        log(f"could not record the catch-up for {sid[:8]}: {e!r}")
+
+
 def catch_up():
-    """Ask the agent to read what was said while it was away.
+    """Ask the agent to read what was said while it was away — only when
+    read_on_init is on (off by default here), and once per Qwen SESSION:
+    this server is restarted under a live session (a resume, a settings
+    change, /mcp), and a turn with no message in it, asked for again on every
+    restart, is exactly what Qwen re-runs whenever it is cancelled.
 
     The client does not read the channels itself: reading is receiving, and the
     broker acks what it hands back, so a silent catch-up would consume the very
     messages the agent is supposed to answer.
 
     Held by another client, the session is told that instead, whatever
-    read_on_init says: nothing can be read as an agent the broker refuses,
-    and the one useful thing is to offer the user a new agent.
+    read_on_init says — but never as a turn: the notice rides on the next a2a
+    tool result (see handle) and stands in the doctor's `client` check.
     """
     me = _me()
     if collides(me):
-        log(f"{KEY} is held by another client; offering {variant(KEY)}")
-        if not say("[a2a] " + collision_text(KEY, me.get("refused"))):
-            log("collision notice not sent")
+        text = "[a2a] " + collision_text(KEY, me.get("refused"))
+        if text != _state["notice_shown"] and text != _state["notice"]:
+            log(f"{KEY} is held by another client; offering {variant(KEY)} "
+                "on the next a2a tool result")
+            _state["notice"] = text
         return
     if not READ_ON_INIT or CATCHUP <= 0:
+        return
+    rec = session_record()
+    sid = (rec or {}).get("sessionId") or SPAWN_SESSION
+    if not sid:
+        log("catch-up skipped: this Qwen session names no session id")
+        return
+    if sid in _caught_up():
+        log(f"catch-up already asked in session {sid[:8]}; not again")
         return
     try:
         chans = api("GET", "/channels", timeout=10)
@@ -1191,8 +1545,9 @@ def catch_up():
         "then end your turn — the next message is pushed in on its own, so "
         "there is nothing to wait for."
     )
-    if say(BRIEF + "\n\n" + note):
-        _state["briefed"] = True
+    # No brief: the MCP instructions carry it.
+    if say("[a2a] " + note):
+        _mark_caught_up(sid)
     else:
         log("catch-up note not sent")
 
@@ -1203,15 +1558,20 @@ def _injectable():
     and the session has not refused peers. Checked BEFORE the stream is
     claimed: a session that cannot take messages must not hold its agent's
     stream."""
+    rec = session_record()
+    if rec and input_route(rec)["path"]:
+        return True                      # its input file: no inbox needed
     if _state["refused"]:
         return False
-    rec = session_record()
     if not rec or not rec.get("ipcPath"):
         return False
     return INBOX.open()
 
 
 def _why_not():
+    rec = session_record()
+    if rec and input_route(rec)["path"]:
+        return ""
     if _state["refused"]:
         return ("this Qwen session refuses peer messages "
                 "(agents.crossSessionInbound is \"refuse\")")
@@ -1248,6 +1608,14 @@ def pump():
         # Cheap (one directory listing), and the record gains its ipcPath
         # within moments of the session starting.
         time.sleep(5)
+    route = input_route(session_record())
+    if route["path"]:
+        log(f"delivering through Qwen's input file {route['path']}: Esc "
+            "cancels an a2a turn for good")
+        tidy_input(time.time(), route["path"])
+    else:
+        log("delivering through Qwen's session inbox"
+            + (f" ({route['why']})" if route["why"] else ""))
     catch_up()
     while _enabled.is_set():
         if _state["refused"]:
@@ -1341,9 +1709,10 @@ def pump_guard():
 
 # --- the brief ---------------------------------------------------------------
 # The same paragraphs the other clients carry. It is returned as the MCP
-# server's `instructions` AND prefixed to the first pushed message, because a
-# session that has never called an a2a tool has no other way to learn any of
-# this.
+# server's `instructions` (Qwen hands them to the model: measured on 0.29.5)
+# in a project that is on, and in the reply of enable_a2a_here when a2a is
+# turned on under a session that started without them. Never inside a pushed
+# frame: see "A TURN QWEN HAS TAKEN CANNOT BE TAKEN BACK" at the top.
 
 BRIEF = (
     f'You are a2a agent "{NAME}". Inbound messages arrive as '
@@ -1571,7 +1940,7 @@ def _enable_a2a_here(a):
         _drop_queue()
         INBOX.close()
     log(f"a2a turned {'on' if on else 'off'} in {os.getcwd()}")
-    return json.dumps({
+    out = {
         "enabled": on,
         "file": str(PROJECT_FILE),
         "next_step": (
@@ -1579,7 +1948,16 @@ def _enable_a2a_here(a):
             "restart." if on else
             "Tell the human a2a is off for this project. The tools stay "
             "listed but nothing is delivered here any more."),
-    })
+    }
+    if on and not _state["instructed"]:
+        # This session started with a2a off, so its MCP instructions carried
+        # no brief, and no pushed frame carries one: this reply is where the
+        # session learns how a2a messages look and how to answer them.
+        out["brief"] = BRIEF
+        out["next_step"] += (" Read `brief`: it is how a2a messages arrive "
+                             "here and how to answer them.")
+        _state["instructed"] = True
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _default_proposal():
@@ -1644,6 +2022,8 @@ def _propose_me(a):
         out["enabled"] = True
         out["a2a"] = ("on for this project: this session receives as soon "
                       "as the name is approved, with no restart")
+        if switched.get("brief"):
+            out["brief"] = switched["brief"]
     return json.dumps(out, ensure_ascii=False, indent=2)
 
 
@@ -1715,10 +2095,17 @@ CONTROLLER_STEP = ("run the a2a installer again and let it add a2a as a "
                    "yourself in Qwen's /peers")
 
 
-def _push_host(rec, kind):
+def _push_host(rec, kind, route=None):
     """The push_host check: can a message reach this session now?"""
     if not _enabled.is_set():
         return _check("push_host", None, detail="skipped: a2a is off")
+    route = route or {}
+    if route.get("path"):
+        return _check("push_host", True,
+                      detail=f"{rec.get('name') or '?'} "
+                             f"({(rec.get('sessionId') or '')[:8]}), "
+                             f"route: Qwen's input file {route['path']} "
+                             "(Esc cancels an a2a turn)")
     why = _why_not()
     if why:
         return _check("push_host", False, "user",
@@ -1734,10 +2121,11 @@ def _push_host(rec, kind):
                       detail=f"token: {kind}")
     return _check("push_host", True,
                   detail=f"{rec.get('name') or '?'} "
-                         f"({(rec.get('sessionId') or '')[:8]}), token: {kind}")
+                         f"({(rec.get('sessionId') or '')[:8]}), token: {kind}"
+                         + (f"; {route['why']}" if route.get("why") else ""))
 
 
-def _checks(me, registered, rec, kind, quiet, stale):
+def _checks(me, registered, rec, kind, quiet, stale, route=None):
     """Every check, in DOCTOR_CHECKS order. The texts are the ones the single
     next_step used to carry, in the same order — "off" first, or an agent in
     a project that never opted in is told to register, or to wait for a
@@ -1793,7 +2181,7 @@ def _checks(me, registered, rec, kind, quiet, stale):
                             "— no restart needed"))
         else:
             c.append(_check("registered", True))
-    c.append(_push_host(rec, kind))
+    c.append(_push_host(rec, kind, route))
     if not on or _why_not():
         c.append(_check("stream", None,
                         detail="skipped: this session cannot be pushed into"))
@@ -1856,12 +2244,13 @@ def _status(a):
     quiet, stale = _quiet()
     rec = session_record() if _enabled.is_set() else None
     kind = credential(rec)[0] if rec and rec.get("ipcPath") else None
+    route = input_route(rec) if rec else {"path": None, "why": ""}
 
     me = _me()
     registered = bool(me.get("registered"))
     stations = me.get("stations") or []
 
-    checks = _checks(me, registered, rec, kind, quiet, stale)
+    checks = _checks(me, registered, rec, kind, quiet, stale, route)
     host = next(c for c in checks if c["check"] == "push_host")
     receives = host["ok"] is True
     reply = _report(checks, fixed, receives) if registered else None
@@ -1913,6 +2302,18 @@ def _status(a):
             "held_in_peers": held,
             "no_receipt": _state["no_receipt"],
             "receipts": receipts,
+            # At most `limit` turns; `holding` while it keeps messages back
+            # (they wait unacked and go as one frame), `times` it has.
+            "brake": {"limit": f"{BRAKE_N} turns / {BRAKE_S:.0f}s",
+                      "holding": _state["brake_on"],
+                      "times": _state["braked"]},
+            "catch_up": READ_ON_INIT and CATCHUP > 0,
+            # How messages go in: Qwen's input file (Esc cancels a turn for
+            # good) or its session inbox (a cancelled turn is run again).
+            "route": ("input_file" if route.get("path") else
+                      "inbox" if rec and rec.get("ipcPath") else None),
+            "input_file": str(route["path"]) if route.get("path") else None,
+            "route_note": route.get("why") or None,
             "qwen_version": _qwen["version"] or None,
         },
         # Local only, and deliberately: /pending MARKS MESSAGES READ, so a
@@ -2190,9 +2591,10 @@ def handle(msg):
         # It is the largest thing a2a puts into a session, and a project that
         # never asked for a2a gets none of it. That is also why there is no
         # QWEN.md in the extension: Qwen would load it in every project.
-        # Enabling later still briefs: catch_up() and the first frame carry it.
+        # Enabling later still briefs: enable_a2a_here's reply carries it.
         if _enabled.is_set():
             result["instructions"] = BRIEF
+            _state["instructed"] = True
         send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif method in ("notifications/initialized", "initialized"):
         return
@@ -2217,9 +2619,17 @@ def handle(msg):
         except Exception as e:
             log(f"tool {name} failed: {e!r}")
             body, is_error = f"{type(e).__name__}: {e}", True
+        content = [{"type": "text", "text": body}]
+        notice = _state["notice"]
+        if notice and _enabled.is_set():
+            # A taken id is said here, once, as a second text block — never
+            # as a turn of its own (see catch_up). The first block stays the
+            # tool's own answer.
+            content.append({"type": "text", "text": notice})
+            _state["notice"], _state["notice_shown"] = "", notice
+            log("collision notice shown on a tool result")
         send({"jsonrpc": "2.0", "id": mid, "result": {
-            "isError": is_error,
-            "content": [{"type": "text", "text": body}]}})
+            "isError": is_error, "content": content}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid,
               "error": {"code": -32601, "message": f"unknown: {method}"}})

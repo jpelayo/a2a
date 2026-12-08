@@ -221,7 +221,7 @@ def main() -> int:
         # The clients ship no README of their own — there is one, at the
         # repo root — so this asserts against that, which is now the only
         # place the launch line is written down for a user.
-        readme = (ROOT / "deploy" / "README.md").read_text()
+        readme = (ROOT / "README.md").read_text()
         check("codex: the root README teaches the two bare commands that make "
               "a session reachable — `--listen unix://` and `--remote "
               "unix://` — because a plain codex has no socket to deliver into",

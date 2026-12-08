@@ -374,6 +374,84 @@ def pure():
     check("setting: anything OpenCode could not read is refused, not edited",
           len(refused) == 6, str(refused))
 
+    # --- Qwen Code's allow rule: the edit, as strict as Qwen's reading --------
+    # Qwen reads settings.json as strip-json-comments + JSON.parse: comments
+    # yes, trailing commas no. The rule goes first in permissions.allow and
+    # nothing else changes.
+    qw, qload = m._with_qwen_allow, m._qwen_load
+    rule = {"permissions": {"allow": ["mcp__a2a__*"]}}
+    check("qwen rule: an empty file becomes settings holding only the rule",
+          json.loads(qw("")) == rule and qw(" \n") == qw(""))
+    check("qwen rule: {} gets it", qload(qw("{}")) == rule)
+    one = qw('{"model": {"name": "x"}}')
+    check("qwen rule: no permissions yet — added as the first member, the "
+          "rest kept as it was",
+          one == '{"permissions": { "allow": ["mcp__a2a__*"] }, '
+                 '"model": {"name": "x"}}', one)
+    src = ('{\n  // keys live here { "and quotes" }\n'
+           '  "security": {"auth": {"selectedType": "openai"}},\n'
+           '  "permissions": {\n    "deny": ["Bash(rm *)"],\n'
+           '    "allow": [\n      "Read"\n    ]\n  }\n}\n')
+    got = qw(src)
+    check("qwen rule: into an existing allow list, first, laid out like the "
+          "rule it goes before — comments and every other byte kept",
+          got == src.replace('"allow": [\n', '"allow": [\n'
+                             '      "mcp__a2a__*",\n', 1), got)
+    check("qwen rule: …and Qwen would read the same settings plus the rule",
+          qload(got) == {"security": {"auth": {"selectedType": "openai"}},
+                         "permissions": {"deny": ["Bash(rm *)"],
+                                         "allow": ["mcp__a2a__*", "Read"]}})
+    nolist = qw('{\n  "permissions": {\n    "ask": ["Edit"]\n  }\n}\n')
+    check("qwen rule: a permissions object without allow gets one",
+          qload(nolist) == {"permissions": {"allow": ["mcp__a2a__*"],
+                                            "ask": ["Edit"]}}, nolist)
+    crlf = qw('{\r\n  "a": 1\r\n}\r\n')
+    check("qwen rule: a CRLF file stays CRLF",
+          crlf == '{\r\n  "permissions": { "allow": ["mcp__a2a__*"] },'
+                  '\r\n  "a": 1\r\n}\r\n', repr(crlf))
+    check("qwen rule: already allowed — by the rule, by the bare server name, "
+          "or in tools.allowed — is left alone",
+          qw('{"permissions": {"allow": ["mcp__a2a__*"]}}') is None
+          and qw('{"permissions": {"allow": ["mcp__a2a"]}}') is None
+          and qw('{"tools": {"allowed": ["mcp__a2a__*"]}}') is None)
+    refused = []
+    for bad in ('{"a": 1,}', '{"model": ', '[1]', '{"permissions": true}',
+                '{"permissions": {"allow": "x"}}', '{"a": 1} {"b": 2}',
+                '{"a": 1 /* }'):
+        try:
+            qw(bad)
+        except ValueError:
+            refused.append(bad)
+    check("qwen rule: anything Qwen could not read (a trailing comma too) or "
+          "that is not the shape it expects is refused, not edited",
+          len(refused) == 7, str(refused))
+
+    # --- Qwen Code's input file: the same edit, for dualOutput.inputFile ------
+    qi = m._with_qwen_input
+    want = {"dualOutput": {"inputFile": ".qwen/a2a-input.jsonl"}}
+    check("qwen input: an empty file becomes settings holding only it",
+          json.loads(qi("")) == want and qload(qi("{}")) == want)
+    src = ('{\n  // keep me\n  "model": {"name": "x"},\n'
+           '  "dualOutput": {\n    "jsonFile": "/tmp/o.jsonl"\n  }\n}\n')
+    got = qi(src)
+    check("qwen input: into an existing dualOutput object, first, every "
+          "other byte kept",
+          got == src.replace('"dualOutput": {\n', '"dualOutput": {\n'
+                             '    "inputFile": ".qwen/a2a-input.jsonl",\n', 1)
+          and qload(got)["dualOutput"] == {
+              "inputFile": ".qwen/a2a-input.jsonl",
+              "jsonFile": "/tmp/o.jsonl"}, got)
+    check("qwen input: one you set yourself is left alone",
+          qi('{"dualOutput": {"inputFile": "/my/own.jsonl"}}') is None)
+    refused = []
+    for bad in ('{"a": 1,}', '{"dualOutput": "x"}', '[1]'):
+        try:
+            qi(bad)
+        except ValueError:
+            refused.append(bad)
+    check("qwen input: anything Qwen could not read is refused, not edited",
+          len(refused) == 3, str(refused))
+
 
 def main() -> int:
     pure()
@@ -949,13 +1027,45 @@ def main() -> int:
 
         m9 = root / "m9"
         home, bin_, cwd, log = qwen_machine(m9, "0.29.5")
+        qset = home / ".qwen" / "settings.json"
+        qsrc = ('{\n  // my model\n  "model": {"name": "qwen3-coder"},\n'
+                '  "permissions": {\n    "allow": ["Read"]\n  }\n}\n')
+        qset.write_text(qsrc)
+        qset.chmod(0o600)
         code, out = run_installer(installer, home, bin_, cwd, [
             "all",          # the one harness found: Qwen Code
             TOKEN,
             "y",            # install
             "y",            # run the command
+            "",             # let Esc cancel a2a turns (the default, yes)
+            "y",            # allow a2a's tools without asking
         ])
         check("qwen: the installer finishes", code == 0, out[-1500:])
+        check("qwen: it offers the input file, default Yes, saying why",
+              "Let Esc cancel a2a turns in Qwen Code? [Y/n]" in out,
+              out[-1500:])
+        check("qwen: it offers the allow rule, default No, saying why",
+              "Allow a2a's tools in Qwen Code? [y/N]" in out
+              and "Qwen runs it again" in out, out[-1500:])
+        check("qwen: both land in settings.json — the input file first in "
+              "the file, the rule first in permissions.allow — the comment "
+              "and everything else kept, the file still 0600",
+              qset.read_text() == qsrc.replace(
+                  '{\n', '{\n  "dualOutput": { "inputFile": '
+                  '".qwen/a2a-input.jsonl" },\n', 1).replace(
+                  '["Read"]', '["mcp__a2a__*", "Read"]')
+              and qset.stat().st_mode & 0o777 == 0o600, qset.read_text())
+        try:
+            mark = json.loads((home / ".qwen" / "a2a-input.json").read_text())
+        except Exception:
+            mark = {}
+        check("qwen: and notes when the input file was set, for the client "
+              "(a qwen started before then does not watch it)",
+              mark.get("value") == ".qwen/a2a-input.jsonl"
+              and isinstance(mark.get("since"), (int, float)), str(mark))
+        check("qwen: the next step is to restart qwen, after which Esc "
+              "cancels an a2a turn", "Esc cancels an a2a turn for good" in out,
+              out[-1500:])
         xdir = home / ".qwen" / "extensions" / "a2a"
         names = sorted(q.name for q in xdir.iterdir()) if xdir.is_dir() else []
         check("qwen: the extension lands in ~/.qwen/extensions/a2a, where "
@@ -995,6 +1105,39 @@ def main() -> int:
               and "restart your running qwen" not in out
               and not any("controllers add" in r for r in ran),
               out[-1200:] + str(ran))
+        check("qwen: and offers neither again (both are there)",
+              "Allow a2a's tools" not in out and "Let Esc cancel" not in out
+              and qset.read_text().count("mcp__a2a__*") == 1
+              and qset.read_text().count("inputFile") == 1, out[-1200:])
+        # Declined: nothing written, and the step says what that means.
+        mq1 = root / "mq-declined"
+        home11, bin11, cwd11, _ = qwen_machine(mq1, "0.29.5")
+        code, out = run_installer(installer, home11, bin11, cwd11, [
+            "all", TOKEN, "y", "y",
+            "n",            # no input file
+            ""])            # the allow rule: ENTER, the default, No
+        check("qwen: both declined, no settings file is written",
+              code == 0 and not (home11 / ".qwen" / "settings.json").exists()
+              and not (home11 / ".qwen" / "a2a-input.json").exists(),
+              out[-1200:])
+        check("qwen: and the steps say an a2a turn cannot be cancelled, to "
+              "answer approvals rather than press Esc, and how to change it",
+              "cannot be cancelled" in out
+              and "answer it instead of pressing Esc" in out
+              and "/permissions" in out, out[-1500:])
+        # A settings file Qwen could not read is never touched.
+        mq2 = root / "mq-unreadable"
+        home12, bin12, cwd12, _ = qwen_machine(mq2, "0.29.5")
+        bad = home12 / ".qwen" / "settings.json"
+        bad.write_text('{"model": {"name": "x"},}\n')
+        code, out = run_installer(installer, home12, bin12, cwd12, [
+            "all", TOKEN, "y", "y"])
+        check("qwen: a settings file Qwen could not read is left as it was, "
+              "with no question, and the step says so",
+              bad.read_text() == '{"model": {"name": "x"},}\n'
+              and "Allow a2a's tools" not in out
+              and "Let Esc cancel" not in out
+              and "could not read the file" in out, out[-1500:])
 
         m10 = root / "m10"
         home, bin_, cwd, log = qwen_machine(m10, "1.0.0-preview.2")
@@ -1009,6 +1152,8 @@ def main() -> int:
               "sessions command)",
               not any("controllers" in r for r in ran)
               and "controllers add" not in out, str(ran))
+        check("qwen 1.0 Preview: and no allow rule (a2a cannot run there)",
+              "Allow a2a's tools" not in out, out[-1200:])
 
         # --- a Hermes that runs its chats in a gateway ------------------------
         m7 = root / "m7"

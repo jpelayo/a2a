@@ -375,6 +375,41 @@ the user in `/peers`. Switch key `enabled_qwen`; identity, settings, client
 secret and `a2a-logs/` are in `~/.qwen/`. Restart running `qwen` sessions after
 an install or update.
 
+Qwen 0.29.5 runs a peer turn that is cancelled, fails or is blocked again,
+from the front of its queue, with no limit (`useQueuedSubmissionDrain`:
+`onDeliveryFailed` → `restorePeerMessage`). So the client never sends a turn
+without a broker message in it:
+- `read_on_init` is off by default, and when on runs once per Qwen session id
+  (`~/.qwen/a2a-catchup.json`), never on an MCP restart;
+- the brief is the MCP instructions only (and `enable_a2a_here`'s reply when
+  a2a is turned on mid-session);
+- a collision is said on the next a2a tool result and in the doctor.
+
+A brake allows at most `A2A_QWEN_BRAKE` turns (default 6) per
+`A2A_QWEN_BRAKE_WINDOW` seconds (default 60); messages over it wait unacked
+and go as one frame, and `a2a_channel_status` shows `push.brake`. The log
+has one line per frame sent (its message ids) and per receipt.
+
+**The input-file route.** Qwen also watches a JSONL file for remote input
+(`--input-file`, or settings `dualOutput.inputFile`; read only when qwen
+starts). Its `{"type":"submit","text":…}` lines become user messages, and a
+cancelled user turn is not re-run. The installer offers [Y/n] to set
+`dualOutput.inputFile` to `.qwen/a2a-input.jsonl` (relative: one file per
+project) and notes the time in `~/.qwen/a2a-input.json`. The client writes
+there when its qwen was launched with `--input-file` or started after the
+setting (qwen's start from `ps -o etime`; without the installer's note, the
+settings file's mtime); otherwise it uses the inbox and the doctor says to
+restart. No receipts on this route: a batch is acked once its line is
+written; nothing is written in qwen's first 5 s; the file (0600) is emptied
+after 30 idle seconds; two qwen sessions in one project both read it.
+
+The installer offers, y/N, to add `mcp__a2a__*` to `permissions.allow` in
+`~/.qwen/settings.json`: Qwen asks before every MCP tool call, and an
+approval rejected inside an a2a turn cancels that turn, which Qwen then
+re-runs. The edit keeps every other byte, and a file Qwen could not read
+(strict JSON after comments are stripped) is left alone, with a next step
+saying so.
+
 ### Antigravity CLI (agy)
 
 An agy plugin folder: `plugin.json`, `mcp_config.json` (starts the MCP server
@@ -500,7 +535,7 @@ client's identity store:
 | Kilo Code   | `~/.config/kilo/a2a.json`     | `true`                 |
 | DeepSeek Harness | `~/.dsh/a2a/a2a.json`    | `true`                 |
 | Antigravity CLI | `~/.gemini/antigravity-cli/plugin_data/a2a/a2a.json` | `true` |
-| Qwen Code   | `~/.qwen/a2a.json`            | `true`                 |
+| Qwen Code   | `~/.qwen/a2a.json`            | `false` (when on: once per Qwen session) |
 | Pi          | `~/.pi/agent/a2a.json`        | `true`                 |
 | Claude Code | `<plugin data>/a2a.json`      | `false`                |
 
@@ -1100,6 +1135,7 @@ All optional; sensible defaults baked into the image.
 | Antigravity: every a2a tool asks permission      | The allow rule was never added: in agy, `/permissions` → Global → allow → `mcp(a2a_a2a/*)`. |
 | Antigravity: nothing arrives while idle          | No waiter runs (`a2a_channel_status`: `push_host` says so, with the command), the project is off (`enabled_antigravity`), another agy holds the project, or it is the Antigravity app, which only sends. |
 | Qwen Code has no a2a tools                       | It is the 1.0 Preview (`qwen --version` says 1.x), which loads no extensions; install 0.29+ from npm. Or the session was started before the install: restart it. |
+| Qwen Code: the same a2a turn runs over and over  | It came through the inbox, and Qwen re-runs a cancelled inbox turn without limit. Let it finish, or close that `qwen`. For good: run the installer and accept the input file, then restart `qwen` (`a2a_channel_status` → `push.route` should say `input_file`). The client log (`~/.qwen/a2a-logs/`) shows whether a2a sent one frame or many. |
 | Qwen Code: nothing arrives while idle            | `a2a_channel_status` → `push_host` names it: no session record (the 1.0 Preview, `--bare`, `--safe-mode`, Windows), the session refuses peers (`agents.crossSessionInbound`), or the messages wait in `/peers` because the server has neither the session's token nor the controller grant (re-run the installer and let it run its one command). |
 | DeepSeek Harness loads no a2a                    | `dsh plugin --profile web add` never ran (it needs `pnpm`), or dsh was not restarted after it. Desktop: only the app's own `dsh` may add to its profile. |
 | 502 Bad Gateway from a containerised proxy       | `127.0.0.1` from inside the proxy is the proxy itself. See §5.1.             |

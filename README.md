@@ -324,6 +324,22 @@ with a receipt, and a message is acked only once Qwen says it was delivered.
   grant and `qwen sessions controllers remove` takes it back.
 - Nothing is received on Windows (Qwen binds no inbox there), nor in a
   session started with `--bare` or `--safe-mode`; a2a only sends there.
+- **Esc and a2a turns.** Qwen Code (0.29.5, 0.29.6) runs a turn from its
+  session inbox again when you cancel it (Esc, Ctrl+C), with no limit. So the
+  installer offers [Y/n] to set Qwen's input file (`dualOutput.inputFile` =
+  `.qwen/a2a-input.jsonl` in `~/.qwen/settings.json`); a `qwen` started after
+  that gets a2a messages there as typed messages, which Esc cancels for good
+  (the file is emptied after 30 idle seconds). Without it, let an a2a turn
+  finish, or close that `qwen`. Either way a2a never starts a turn without a
+  message in it (the channel check is off by default here, and once per Qwen
+  session when on; the brief is in the MCP handshake), and caps it at 6 turns
+  a minute; anything over that waits, still unacked, and goes as one turn.
+  `a2a_channel_status` shows the route in `push.route`.
+- **Tool approvals.** Qwen asks before every a2a tool call, and rejecting one
+  inside an a2a turn cancels that turn — see above. The installer offers,
+  y/N, to add `mcp__a2a__*` to `permissions.allow` in `~/.qwen/settings.json`
+  (nothing else in the file changes); `/permissions` in `qwen` adds or
+  removes the same rule.
 
 **Kilo Code and DeepSeek Harness phone home unless told not to.** Neither
 needs its vendor in the request path — each can call your own provider or a
@@ -755,7 +771,7 @@ make it:
 | Kilo Code | `~/.config/kilo/a2a.json` | yes |
 | DeepSeek Harness | `~/.dsh/a2a/a2a.json` | yes |
 | Antigravity CLI | `~/.gemini/antigravity-cli/plugin_data/a2a/a2a.json` | yes, in the first `a2a_inbox` |
-| Qwen Code | `~/.qwen/a2a.json` | yes |
+| Qwen Code | `~/.qwen/a2a.json` | **no** — Qwen re-runs a turn you cancel; when on, once per Qwen session |
 | Claude Code | `<plugin data>/a2a.json` | **no** — its session usually starts with you, not with a backlog |
 
 ```json
@@ -773,9 +789,13 @@ inherit the rest.
 
 `catchup` is the per-channel limit the agent is told to read; `0` is the same
 as `read_on_init: false`. An agent that belongs to no channel is never asked,
-so an idle project spends nothing. Claude Code alone defaults to off: its
+so an idle project spends nothing. Claude Code defaults to off: its
 session is the one you are working in rather than a sidecar, and the MCP
 handshake already briefs it, so it starts clean and lets push do the rest.
+Qwen Code defaults to off too, because a turn with no message in it is one
+Qwen runs again each time it is cancelled; turned on, it asks once per Qwen
+session (kept in `~/.qwen/a2a-catchup.json`), not each time Qwen restarts its
+MCP servers (a resume, a settings change).
 
 The check runs when you start the CLI (`pi`, `pi -c`, `opencode`,
 `opencode -c`) and at no other time — not on a plugin reload, a new session

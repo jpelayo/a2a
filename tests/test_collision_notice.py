@@ -14,7 +14,9 @@ is a transfer). Whatever read_on_init says: nothing can be read as an agent
 the broker refuses.
 
 Here: OpenCode (the real plugin under node), Claude Code, Codex, Qwen and
-Antigravity (the real modules, network stubbed). Kilo, dsh and Pi are in
+Antigravity (the real modules, network stubbed). Qwen alone says it on the
+next a2a tool result rather than as a turn: Qwen re-runs a cancelled peer
+turn without limit. Kilo, dsh and Pi are in
 their own client tests, Hermes in test_hermes_client.py, and what
 propose_me then asks for in test_propose_station.py. No broker, no harness.
 """
@@ -234,28 +236,39 @@ def main() -> int:
     for k in ("PLUGIN_DATA", "PWD"):
         os.environ.pop(k, None)
 
-    # --- Qwen Code: catch_up, the start frame ------------------------------
+    # --- Qwen Code: catch_up, never a turn for the notice -------------------
+    # Qwen re-runs a cancelled peer turn without limit, so the notice is not
+    # a frame: it waits for the next a2a tool result (test_qwen_client.py
+    # checks that end, through the real server).
     os.environ["QWEN_HOME"] = tempfile.mkdtemp(prefix="a2a-coll-qwen-")
     qx = load(QWEN, "coll_qwen")
     sent = []
     qx.say = lambda text: (sent.append(text), True)[1]
+    qx.session_record = lambda: {"sessionId": "s-coll"}
     paths.clear()
     me["v"] = ME_COLLIDES
     qx.api = cx.api
     qx.READ_ON_INIT, qx.CATCHUP = True, 10
     qx.catch_up()
-    check("qwen: on a collision the session gets one notice frame, offering "
-          "team-qwen, instead of the catch-up",
-          len(sent) == 1 and NOTICE in sent[0] and '"team-qwen"' in sent[0]
-          and "read_channel" not in sent[0], str(sent))
+    check("qwen: on a collision no turn is sent; the notice, offering "
+          "team-qwen, waits for the next tool result instead of the catch-up",
+          sent == [] and NOTICE in qx._state["notice"]
+          and '"team-qwen"' in qx._state["notice"]
+          and "read_channel" not in qx._state["notice"],
+          f"{sent} {qx._state['notice']!r}")
     check("qwen: and lists no channels", "/channels" not in paths,
           str(paths))
-    sent.clear()
+    qx._state["notice"] = ""
     me["v"] = ME_OK
     qx.catch_up()
-    check("qwen: without one, the catch-up is as before",
+    check("qwen: without one, the catch-up (read_on_init on) is as before, "
+          "without the brief",
           len(sent) == 1 and "read_channel" in sent[0]
-          and NOTICE not in sent[0], str(sent))
+          and NOTICE not in sent[0] and "You are a2a agent" not in sent[0],
+          str(sent))
+    qx.catch_up()
+    check("qwen: and only once per Qwen session",
+          len(sent) == 1, str(sent))
     shutil.rmtree(os.environ.pop("QWEN_HOME"), ignore_errors=True)
 
     print()
