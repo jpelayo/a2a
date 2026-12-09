@@ -1563,6 +1563,16 @@ def _emit(line: str) -> None:
     meta["addressed"] = _flat(m.get("addressed"))
     if m.get("kind") == "broadcast":
         meta["broadcast_id"] = m.get("broadcast_id", "")
+    # When it was SENT — the session otherwise sees only when it arrived, and
+    # a message held back (a reconnect, a replay) reads as current.
+    ts = m.get("ts")
+    if ts:
+        try:
+            meta["sent"] = (
+                datetime.fromtimestamp(float(ts), tz=timezone.utc)
+                .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
     # Only when it is soon: the default deadline is a year out, and repeating
     # that on every message would be noise rather than information.
     exp = m.get("expires_at")

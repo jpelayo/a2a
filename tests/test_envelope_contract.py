@@ -157,6 +157,9 @@ def main() -> int:
     check("claude: the deadline reaches the session as a readable instant",
           meta.get("expires", "").startswith("2026-08-21T19:58:35"),
           str(meta.get("expires")))
+    check("claude: says when it was sent, as a readable instant",
+          meta.get("sent", "").startswith("1970-01-01T00:00:01"),
+          str(meta.get("sent")))
     content, _ = claude_notify(MSG)
     check("claude: the body opens with the sender, because the host renders "
           "only the content on the transcript line and a human reading it "
@@ -188,6 +191,10 @@ def main() -> int:
               named.endswith("your turn</channel>"), named)
         check(f"{label}: renders the deadline as an ISO instant in UTC",
               'expires="2026-08-21T19:58:35.151Z"' in named, named)
+        check(f"{label}: says when it was SENT, after addressed and before "
+              f"the deadline — a message held for an hour must not read as "
+              f"new", 'addressed="alice" sent="1970-01-01T00:00:01.000Z" '
+              'expires=' in named, named)
 
     # --- Codex: the same string, from a third language -----------------------
     named, room = codex_envelopes()
@@ -239,6 +246,55 @@ def main() -> int:
           qx.batch_text([named]) == named
           and qx.batch_text([named, room]) == hx.batch_text([named, room]),
           qx.batch_text([named, room])[:80])
+
+    # --- a held batch says how old it is, and what expired ------------------
+    # A Kilo session got a batch held for 1h47m, all of it expired, with
+    # nothing saying so. Every client that batches renders the same header.
+    NOW = 1765270800.0                        # 2025-12-09T09:00:00Z
+    CASES = [
+        ([{"text": "a", "ts": NOW - 5}, {"text": "b", "ts": NOW - 2}], 0),
+        ([{"text": "a", "ts": NOW - 6420}, {"text": "b", "ts": NOW - 60}], 0),
+        ([{"text": "a", "ts": NOW - 6420}], 2),
+        ([{"text": "a", "ts": NOW - 90}], 0),
+        ([{"text": "a", "ts": NOW - 5}], 1),
+        (["a", "b"], 0),
+    ]
+    want = [
+        "[a2a] 2 messages arrived while you were working:\n\na\n\nb",
+        "[a2a] 2 messages arrived while you were working (oldest sent "
+        "07:13 UTC, 1h47m ago):\n\na\n\nb",
+        "[a2a] 1 message (oldest sent 07:13 UTC, 1h47m ago; 2 expired "
+        "messages dropped unread):\n\na",
+        "[a2a] 1 message (oldest sent 08:58 UTC, 1m ago):\n\na",
+        "[a2a] 1 message (1 expired message dropped unread):\n\na",
+        "[a2a] 2 messages arrived while you were working:\n\na\n\nb",
+    ]
+    headers = {
+        "qwen": [qx.batch_text(i, d, NOW) for i, d in CASES],
+        "hermes": [hx.batch_text(i, d, NOW) for i, d in CASES],
+    }
+    for label, path in (("opencode", OPENCODE), ("kilocode", KILOCODE),
+                        ("dsh", DSH), ("pi", PI)):
+        src = path.read_text()
+        lifted = []
+        for fn in ("function batchText", "function ago"):
+            i = src.index(fn)
+            lifted.append(src[i:src.index("\n}", i) + 2])
+        calls = ", ".join(f"batchText({json.dumps(i)}, {d}, {NOW * 1000})"
+                          for i, d in CASES)
+        tmp = Path(tempfile.mkdtemp(prefix="a2a-batch-")) / f"b{path.suffix}"
+        tmp.write_text("\n".join(lifted)
+                       + f'\nconsole.log("@@" + JSON.stringify([{calls}]))\n')
+        res = subprocess.run(["node", str(tmp)], capture_output=True,
+                             text=True, timeout=60)
+        got = [l for l in res.stdout.splitlines() if l.startswith("@@")]
+        headers[label] = (json.loads(got[0][2:]) if got
+                          else [f"ERROR {res.stderr[:200]}"])
+    for label, got in headers.items():
+        check(f"{label}: a batch header says how old the oldest message is "
+              f"and how many expired ones were dropped — exactly as the "
+              f"other clients say it", got == want,
+              json.dumps([g for g, w in zip(got, want) if g != w])[:400])
 
     # --- a DM over a station link: the sender is "name@station" --------------
     # The broker signs a DM that crossed a link as "alice@A", and the reply is

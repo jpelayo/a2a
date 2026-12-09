@@ -584,6 +584,10 @@ def envelope(m):
         attrs.append(f'broadcast_id="{esc(m["broadcast_id"])}"')
     attrs.append(f'audience="{esc(flat(m.get("audience")))}"')
     attrs.append(f'addressed="{esc(flat(m.get("addressed")))}"')
+    if m.get("ts"):
+        # When it was SENT, not when a2a_inbox handed it over: a message that
+        # waited in the queue otherwise reads as current.
+        attrs.append(f'sent="{iso_utc(m["ts"])}"')
     if m.get("expires_at"):
         # ISO-8601 in UTC, matching the other clients byte for byte. A raw
         # epoch float here is unreadable: an agent cannot tell a deadline a day
@@ -591,6 +595,53 @@ def envelope(m):
         # and one of them said so.
         attrs.append(f'expires="{iso_utc(m["expires_at"])}"')
     return f'<channel {" ".join(attrs)}>{m.get("text") or ""}</channel>'
+
+
+def _ago(ms):
+    s = int(ms // 1000)
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    return f"{m // 60}h{m % 60:02d}m"
+
+
+def batch_text(items, dropped=0, now=None):
+    """Messages handed over together, headed — the same text in every client.
+
+    `items` are envelopes, or {"text", "ts"} dicts. The head says how old the
+    oldest is (once it is a minute old) and how many expired unread, because
+    a batch that waited otherwise reads as if it had just been written."""
+    now_ms = (time.time() if now is None else now) * 1000
+    items = [{"text": i} if isinstance(i, str) else i for i in items]
+    notes = []
+    ts = [i.get("ts") for i in items if i.get("ts")]
+    if ts:
+        oldest = min(ts)
+        if now_ms - oldest * 1000 >= 60_000:
+            notes.append(f"oldest sent {iso_utc(oldest)[11:16]} UTC, "
+                         f"{_ago(now_ms - oldest * 1000)} ago")
+    if dropped:
+        notes.append(f"{dropped} expired "
+                     f"{'message' if dropped == 1 else 'messages'} dropped "
+                     f"unread")
+    texts = [i["text"] for i in items]
+    head = f" ({'; '.join(notes)})" if notes else ""
+    if len(texts) == 1:
+        return f"[a2a] 1 message{head}:\n\n{texts[0]}" if notes else texts[0]
+    return (f"[a2a] {len(texts)} messages arrived while you were working"
+            f"{head}:\n\n" + "\n\n".join(texts))
+
+
+def _expired(m, now=None):
+    """Past its deadline: never handed to the model — acting on it late is
+    worse than not acting, which is what expires_in means."""
+    try:
+        exp = float(m.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    return 0 < exp <= (time.time() if now is None else now)
 
 
 # --- one receiver per project: the lock ----------------------------------------
@@ -1487,6 +1538,16 @@ def _a2a_inbox(a):
                            "next_step": "Nothing arrives in this session; do "
                            "not start a waiter. The send tools still work."})
     with _inbox_lock:
+        # Expired while queued: retired (acked) here, never handed over.
+        stale = [m for m in _inbox if _expired(m)]
+        if stale:
+            gone = {m.get("id") for m in stale}
+            _inbox[:] = [m for m in _inbox if m.get("id") not in gone]
+            with _ack_lock:
+                for mid in gone:
+                    _inbox_ids.discard(mid)
+                    _seen.add(mid)
+                    _to_ack[mid] = _owner.pop(mid, None) or KEY
         take, envs, size = [], [], 0
         for m in _inbox[:INBOX_MAX]:
             env = envelope(m)
@@ -1502,6 +1563,10 @@ def _a2a_inbox(a):
             _seen.add(m.get("id"))
             owners[m.get("id")] = _owner.pop(m.get("id"), None) or KEY
         left = len(_inbox)
+    if stale:
+        log(f"dropped {len(stale)} expired message(s): "
+            f"{', '.join(sorted(str(m.get('id')) for m in stale))}")
+        flush_acks()
     parts = []
     if not _state["briefed"]:
         _state["briefed"] = True
@@ -1509,7 +1574,14 @@ def _a2a_inbox(a):
         note = _catchup_note()
         if note:
             parts.append(note)
-    parts += envs
+    if envs:
+        parts.append(batch_text(
+            [{"text": e, "ts": m.get("ts")} for e, m in zip(envs, take)],
+            dropped=len(stale)))
+    elif stale:
+        parts.append(f"[a2a] {len(stale)} expired "
+                     f"{'message' if len(stale) == 1 else 'messages'} dropped "
+                     f"unread.")
     if take:
         with _ack_lock:
             _handed.update(owners)

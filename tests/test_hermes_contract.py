@@ -284,7 +284,10 @@ def gateway_chats(src: Path) -> None:
           in read("hermes_cli/gateway_runtime.py"), "")
     check("the home override scopes it to this bot",
           "def set_hermes_home_override(" in read("hermes_constants.py"), "")
-    state = read("hermes_state_local.py")
+    # hermes_state_local.py until 1.0.0; the persistence package since.
+    state = (read("hermes_state_local.py")
+             + read("persistence/sqlite/_schema_ddl.py")
+             + read("persistence/sqlite/authority/_local.py"))
     check("a chat's receipt is state_meta 'gateway.local_policy.v1:<id>', "
           "with its route: the key the plugin delivers by",
           "POLICY_PREFIX = 'gateway.local_policy.v1:'" in state
@@ -319,7 +322,11 @@ def main() -> int:
         return 2
 
     plugins = tree(src, "hermes_cli/plugins.py")
-    ctx = find(plugins, ast.ClassDef, "PluginContext")
+    # Since 1.0.0 PluginContext lives in plugins_context.py; plugins.py
+    # re-exports it ("this facade stays its public import path").
+    ctx = (find(plugins, ast.ClassDef, "PluginContext")
+           or find(tree(src, "hermes_cli/plugins_context.py"), ast.ClassDef,
+                   "PluginContext"))
     mgr = find(plugins, ast.ClassDef, "PluginManager")
     check("PluginContext and PluginManager exist", ctx and mgr, "")
 
@@ -354,8 +361,10 @@ def main() -> int:
           "plugin streams only in a process where it is true",
           gw is not None and is_property(gw), "")
     text = (src / "hermes_cli" / "plugins.py").read_text()
+    ctx_file = src / "hermes_cli" / "plugins_context.py"
     check("the context reaches its manager as ctx._manager",
-          "self._manager = manager" in text, "")
+          "self._manager = manager" in text + (
+              ctx_file.read_text() if ctx_file.is_file() else ""), "")
     check("pre_llm_call is a valid hook", re.search(
         r'VALID_HOOKS[^=]*=\s*\{[^}]*"pre_llm_call"', text, re.S) is not None,
         "")
@@ -447,15 +456,19 @@ def main() -> int:
           nm is not None and '"tui"' in nm.group(1)
           and '"desktop"' in nm.group(1), "")
     # Settings older than `home` are judged against the bot's own sessions.
-    common = src / "hermes_state_common.py"
-    common_text = common.read_text() if common.is_file() else ""
+    # hermes_state*.py until 1.0.0; the persistence package since.
+    def texts(*rels):
+        return "".join((src / r).read_text() for r in rels
+                       if (src / r).is_file())
+    common_text = texts("hermes_state_common.py",
+                        "persistence/sqlite/_schema_ddl.py")
     check("state.db keeps sessions(id …): the session key is that id",
           re.search(r"CREATE TABLE IF NOT EXISTS sessions \(\s*id TEXT "
                     r"PRIMARY KEY", common_text) is not None, "")
-    hs = src / "hermes_state.py"
     check("state.db lives in the profile home",
-          hs.is_file() and 'get_hermes_home() / "state.db"' in hs.read_text(),
-          "")
+          'get_hermes_home() / "state.db"' in texts("hermes_state.py")
+          or 'Path(scope.hermes_home_key) / "state.db"'
+          in texts("persistence_assembly.py"), "")
     reg = src / "tui_gateway" / "session_registry.py"
     reg_text = (reg.read_text() if reg.is_file() else "") + srv.read_text()
     check("a conversation's session key is a new session id",
@@ -507,15 +520,15 @@ def main() -> int:
     check("cron.jobs.get_job(job_id) exists", gj is not None
           and params(gj)[:1] == ["job_id"],
           f"params {params(gj) if gj else None}")
-    ja = src / "tools" / "cronjob_job_args.py"
-    ja_text = ja.read_text() if ja.is_file() else ""
-    origin_fn = (ja_text.split("def _origin_from_env", 1) + [""])[1][:3000]
+    # tools/cronjob_job_args.py until 1.0.0; cron/job_args.py since.
+    ja_text = texts("tools/cronjob_job_args.py", "cron/job_args.py")
+    origin_fn = (ja_text.split("def _origin_from_env", 1) + [""])[1][:4000]
     for key in ("platform", "chat_id", "thread_id", "user_id"):
         check(f"a job's origin records {key!r} from the creator's turn — what "
               "the plugin compares with the route and the owner",
-              f'"{key}"' in origin_fn, "tools/cronjob_job_args.py")
-    tc = src / "hermes_cli" / "tools_config.py"
-    tc_text = tc.read_text() if tc.is_file() else ""
+              f'"{key}"' in origin_fn, "cron origin")
+    # hermes_cli/tools_config.py until 1.0.0; tools/toolsets.py since.
+    tc_text = texts("hermes_cli/tools_config.py", "tools/toolsets.py")
     check("'a2a' is a default-off toolset — a cron job gets the tools only by "
           "listing it in enabled_toolsets, as CLAUDE.md says",
           re.search(r"_DEFAULT_OFF_TOOLSETS[^=]*=\s*\{[^}]*\"a2a\"", tc_text,
@@ -611,7 +624,17 @@ def main() -> int:
           < cmd.find("from hermes_cli.web_server import start_server"),
           cmd[:400])
     ws = text_of("hermes_cli/web_server.py")
+    # The function that makes the decision: start_server itself, or (since
+    # 1.0.0, where start_server is a thin wrapper) whichever function holds
+    # the call.
     start = body(ws, "start_server", 20000)
+    if "activate_multi_profile_hosting_eagerly()" not in start and ws:
+        for fn in ast.walk(ast.parse(ws)):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                seg = ast.get_source_segment(ws, fn) or ""
+                if ("activate_multi_profile_hosting_eagerly()" in seg
+                        and "server.startup()" in seg):
+                    start = seg
     check("start_server makes the multi-profile decision BEFORE the server "
           "starts (and with it the lifespan that installs the injector)",
           0 <= start.find("activate_multi_profile_hosting_eagerly()")
@@ -657,7 +680,9 @@ def main() -> int:
           '"dashboard" / "manifest.json"' in wd, "")
     check("it imports the manifest's `api` file and mounts its `router`",
           'data.get("api")' in wd and 'getattr(mod, "router", None)' in wd
-          and "spec.loader.exec_module(mod)" in wd, "")
+          and ("spec.loader.exec_module(mod)" in wd
+               or "import_user_code(api_path, f\"hermes_dashboard_plugin_"
+               in wd), "")
     check("only for a plugin in plugins.enabled",
           '"not in plugins.enabled"' in wd, "")
     check("in the dashboard process by default (plugins.isolation: "
@@ -676,10 +701,16 @@ def main() -> int:
           "(bind_module), which server.py registers",
           "bind_module(globals(), server" in body(msw, "register")
           and "_model_switch" in srv_text, "")
-    check("…whose body names server globals it does not define itself "
-          "(_TurnScopes) — so only the SERVER's copy can run",
-          "_TurnScopes()" in msw
-          and re.search(r"^class _TurnScopes\b", msw, re.M) is None, "")
+    if "_TurnScopes" in msw:
+        check("…whose body names server globals it does not define itself "
+              "(_TurnScopes) — so only the SERVER's copy can run",
+              "_TurnScopes()" in msw
+              and re.search(r"^class _TurnScopes\b", msw, re.M) is None, "")
+    else:
+        # 1.0.0: the body no longer names _TurnScopes. The waker enters the
+        # server's copy regardless (checked below), which is always right.
+        print("---- model_switch names no _TurnScopes here: the module copy "
+              "check does not apply")
     real_scope_check(src)
     api_code = API.read_text().split('"""', 2)[-1]
     check("the waker never imports tui_gateway.model_switch",

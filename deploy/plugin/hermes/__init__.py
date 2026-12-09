@@ -954,19 +954,52 @@ def envelope(m):
         attrs.append(f'broadcast_id="{esc(m["broadcast_id"])}"')
     attrs.append(f'audience="{esc(flat(m.get("audience")))}"')
     attrs.append(f'addressed="{esc(flat(m.get("addressed")))}"')
+    if m.get("ts"):
+        # When it was SENT. A batch handed over long after it arrived would
+        # otherwise read as current: the turn's own clock is the hand-off.
+        attrs.append(f'sent="{iso_utc(m["ts"])}"')
     if m.get("expires_at"):
         attrs.append(f'expires="{iso_utc(m["expires_at"])}"')
     return f'<channel {" ".join(attrs)}>{m.get("text") or ""}</channel>'
 
 
-def batch_text(texts):
-    """One hand-off from several envelopes. A single message is exactly its
-    envelope; two or more get one line saying how many, then each, in arrival
-    order. The same shape in every client."""
+def _ago(secs):
+    """`45s`, `12m`, `1h47m` — how long ago, the same in every client."""
+    s = int(secs // 1)
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    return f"{m // 60}h{m % 60:02d}m"
+
+
+def batch_text(items, dropped=0, now=None):
+    """One hand-off from several envelopes, in arrival order. `items` are
+    envelope strings, or {"text", "ts"} dicts. A single fresh message is
+    exactly its envelope; otherwise one line first says how many, and — when
+    it matters — how old the oldest is (sent a minute or more ago) and how
+    many expired before they could be handed over. The same shape, byte for
+    byte, in every client."""
+    now = time.time() if now is None else now
+    items = [{"text": i} if isinstance(i, str) else i for i in items]
+    notes = []
+    sent = [i.get("ts") for i in items if i.get("ts")]
+    if sent:
+        oldest = min(sent)
+        if now - oldest >= 60:
+            notes.append(f"oldest sent {iso_utc(oldest)[11:16]} UTC, "
+                         f"{_ago(now - oldest)} ago")
+    if dropped:
+        notes.append(f"{dropped} expired "
+                     f"{'message' if dropped == 1 else 'messages'} "
+                     f"dropped unread")
+    texts = [i.get("text") or "" for i in items]
+    head = f" ({'; '.join(notes)})" if notes else ""
     if len(texts) == 1:
-        return texts[0]
-    return (f"[a2a] {len(texts)} messages arrived while you were working:\n\n"
-            + "\n\n".join(texts))
+        return f"[a2a] 1 message{head}:\n\n{texts[0]}" if notes else texts[0]
+    return (f"[a2a] {len(texts)} messages arrived while you were working"
+            f"{head}:\n\n" + "\n\n".join(texts))
 
 
 # Only an a2a envelope's own id: a bare id="…" elsewhere in a turn is not ours.
@@ -1393,7 +1426,8 @@ class A2AHermes:
         self._ackq: dict[str, set] = {}          # agent -> ids to ack
         self._briefed: set = set()               # session ids
         self.state = {"connected": False, "delivered": 0, "observed": 0,
-                      "acked": 0, "last": "", "error": "", "last_line": 0.0}
+                      "acked": 0, "last": "", "error": "", "last_line": 0.0,
+                      "expired_dropped": 0}
         self._version_checked = False
         # The collision notice, or None: set by the stream thread when the
         # broker refuses this bot's id because another client holds it, and
@@ -1425,7 +1459,12 @@ class A2AHermes:
         # "held", unacked — and go over as ONE text when it ends.
         self._busy_sid = None
         self._busy_since = 0.0
-        self._held: list[tuple[str, str]] = []   # (msg id, envelope)
+        # (msg id, envelope, sent ts, expires_at)
+        self._held: list[tuple] = []
+        # Held messages that expired before they could go over: acked
+        # unread, and counted for the next handed-over text's header until
+        # one carries it.
+        self._dropped = 0
         # The hold (see _Hold): this plugin's transport on the route
         # conversation in the dashboard, and the doctor's view of it. Changed
         # under _hold_lock only (the hold thread, and stop()).
@@ -2687,14 +2726,19 @@ class A2AHermes:
             if self._route_busy() or self._held:
                 self.deliveries[mid] = {"state": "held", "agent": stream_key,
                                         "t": time.time()}
-                self._held.append((mid, envelope(msg)))
+                self._held.append((mid, envelope(msg), msg.get("ts"),
+                                   msg.get("expires_at")))
                 self.state["last"] = f"{msg.get('channel')}/{msg.get('sender')}"
                 return True
             self.deliveries[mid] = {"state": "reserved", "agent": stream_key,
                                     "t": time.time()}
-        ok = self._inject(envelope(msg))
+            dropped = self._dropped
+        ok = self._inject(batch_text(
+            [{"text": envelope(msg), "ts": msg.get("ts")}], dropped))
         with self._lock:
             d = self.deliveries.get(mid)
+            if ok:
+                self._dropped -= dropped
             if not ok:
                 if d is not None and d["state"] == "reserved":
                     del self.deliveries[mid]
@@ -2751,10 +2795,30 @@ class A2AHermes:
                 return True
             if not self.enabled:
                 # Off: not ours to inject. Unacked, so the broker keeps them.
-                for mid, _ in self._held:
+                for mid, *_ in self._held:
                     self.deliveries.pop(mid, None)
                 self._held.clear()
                 return True
+            # Expired while held: the broker never hands one over, but it can
+            # expire HERE (a long turn). Shown late it reads as current, so it
+            # is acked unread and counted for the header instead.
+            now = time.time()
+            gone = [h for h in self._held if h[3] and h[3] <= now]
+            if gone:
+                self._held[:] = [h for h in self._held
+                                 if not (h[3] and h[3] <= now)]
+                for mid, *_ in gone:
+                    d = self.deliveries.get(mid)
+                    if d is not None:
+                        d["state"], d["t"] = "observed", now
+                        self._ackq.setdefault(d["agent"], set()).add(mid)
+                self._dropped += len(gone)
+                self.state["expired_dropped"] += len(gone)
+                self._ack_wake.set()
+                self.log(f"dropped {len(gone)} expired message(s): "
+                         + ", ".join(h[0] for h in gone))
+                if not self._held:
+                    return True
             part, chars = [], 0
             while self._held and len(part) < BATCH_MAX:
                 n = len(self._held[0][1])
@@ -2762,16 +2826,20 @@ class A2AHermes:
                     break
                 part.append(self._held.pop(0))
                 chars += n
-            for mid, _ in part:
+            for mid, *_ in part:
                 d = self.deliveries.get(mid)
                 if d is not None and d["state"] == "held":
                     d["state"], d["t"] = "reserved", time.time()
             more = len(self._held)
+            dropped = self._dropped
         self.log(f"handing over {len(part)} held message(s) as one"
                  + (f"; {more} more after this turn" if more else ""))
-        ok = self._inject(batch_text([e for _, e in part]))
+        ok = self._inject(batch_text(
+            [{"text": h[1], "ts": h[2]} for h in part], dropped))
         with self._lock:
-            for mid, _ in part:
+            if ok:
+                self._dropped -= dropped
+            for mid, *_ in part:
                 d = self.deliveries.get(mid)
                 if d is None or d["state"] != "reserved":
                     continue
@@ -2781,7 +2849,7 @@ class A2AHermes:
                     del self.deliveries[mid]
             if not ok:
                 # The rest goes back with them: the broker replays them all.
-                for mid, _ in self._held:
+                for mid, *_ in self._held:
                     self.deliveries.pop(mid, None)
                 self._held.clear()
                 self.state["error"] = (
@@ -3238,6 +3306,8 @@ class A2AHermes:
                 # Arrived while the route's chat ran a turn; handed over
                 # together when it ends.
                 "held": len(self._held),
+                # Expired while held: acked unread, never shown.
+                "expired_dropped": self.state["expired_dropped"],
                 "last_delivery": self.state["last"] or None,
                 "last_error": self.state["error"] or None,
                 "gateway": self._gateway(),

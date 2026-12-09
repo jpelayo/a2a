@@ -19,6 +19,7 @@ broker whose stream the scenario feeds.
 Needs node 22+. No broker, no database.
 """
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -98,7 +99,7 @@ let status = {}
 const mod = await import(%(module)s)
 const out = {}
 
-if (MODE === "v1" || MODE === "v1-nostatus") {
+if (MODE.startsWith("v1")) {
   const session = {
     list: async () => ({ data: [{ id: "ses_x", directory: project, time: { updated: 1 } }] }),
     promptAsync: async (a) => {
@@ -106,13 +107,20 @@ if (MODE === "v1" || MODE === "v1-nostatus") {
       return {}
     },
   }
-  if (MODE === "v1") session.status = async () => ({ data: status })
+  if (MODE !== "v1-nostatus") session.status = async () => ({ data: status })
   const client = { app: { log: async () => {} }, session }
   const hooks = await mod.default.server({ client, directory: project })
   await wait(1500)
   status = { ses_x: { type: "busy" } }
-  for (const id of ["m1", "m2", "m3"]) streams.at(-1).push(msg(id))
-  await wait(800)
+  // Stale: held through the turn, one expires while it waits and one was
+  // written an hour ago.
+  const now = Date.now() / 1000
+  const expiring = { ...msg("x1"), ts: now, expires_at: now + 1 }
+  const burst = MODE === "v1-stale"
+    ? [expiring, { ...msg("o1"), ts: now - 3600 }, { ...msg("f1"), ts: now }]
+    : MODE === "v1-allexpired" ? [expiring] : ["m1", "m2", "m3"].map(msg)
+  for (const m of burst) streams.at(-1).push(m)
+  await wait(MODE === "v1-stale" || MODE === "v1-allexpired" ? 1600 : 800)
   out.while_busy = [...prompts]
   out.acks_while_busy = acks()
   status = {}
@@ -204,6 +212,24 @@ def main() -> int:
         check("and nothing is lost", all(
               any(f"msg-{i}" in t for t in ns.get("prompts", []))
               for i in ("m1", "m2", "m3")), str(ns.get("prompts"))[:300])
+
+        s = run(base, "v1-stale")
+        sp = [t for t in s.get("prompts", []) if "msg-" in t]
+        t = sp[0] if sp else ""
+        check("stale: a message that expired while held is not handed over, "
+              "and is acked (retired)",
+              len(sp) == 1 and "msg-x1" not in t and "x1" in s.get("acks", []),
+              f"{sp} {s.get('acks')}"[:400])
+        check("stale: the header says how old the batch is and what expired",
+              re.match(r"\[a2a\] 2 messages arrived while you were working "
+                       r"\(oldest sent \d\d:\d\d UTC, 1h00m ago; 1 expired "
+                       r"message dropped unread\):", t) is not None, t[:300])
+        check("stale: every envelope says when it was sent",
+              t.count(' sent="') == 2, t[:400])
+        a = run(base, "v1-allexpired")
+        check("all expired: no turn at all, and the message is acked",
+              not any("msg-" in p for p in a.get("prompts", []))
+              and "x1" in a.get("acks", []), str(a)[:300])
 
         v2 = run(base, "v2")
         ps = v2.get("prompts", [])

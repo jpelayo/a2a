@@ -20,6 +20,7 @@ and a fake broker whose stream the scenario feeds.
 Needs node. No broker, no database.
 """
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -142,6 +143,24 @@ if (job.name === "burst") {
   out.followups = followups()
   out.acks = acks()
 }
+// Held through a turn: one expires while it waits, one was written an hour
+// ago. Only what is still current goes over, under a header that says so.
+if (job.name === "stale" || job.name === "allexpired") {
+  agent.status = "running"
+  await emit("agent/status", { agent, status: "running" })
+  const now = Date.now() / 1000
+  streams.at(-1).push({ ...msg("x1"), ts: now, expires_at: now + 1 })
+  if (job.name === "stale") {
+    streams.at(-1).push({ ...msg("o1"), ts: now - 3600 })
+    streams.at(-1).push({ ...msg("f1"), ts: now })
+  }
+  await wait(1600)
+  agent.status = "idle"
+  await emit("agent/status", { agent, status: "idle" })
+  await wait(800)
+  out.followups = followups()
+  out.acks = acks()
+}
 if (job.name === "idle") {
   streams.at(-1).push(msg("m1"))
   await wait(600)
@@ -200,6 +219,24 @@ def main() -> int:
               str(f)[:400])
         check("and all three are acked once handed over",
               sorted(b.get("acks", [])) == ["m1", "m2", "m3"], str(b.get("acks")))
+
+        s = run(base, "stale")
+        sp = s.get("followups", [])
+        t = sp[0] if sp else ""
+        check("stale: a message that expired while held is not handed over, "
+              "and is acked (retired)",
+              len(sp) == 1 and "msg-x1" not in t and "x1" in s.get("acks", []),
+              f"{sp} {s.get('acks')}"[:400])
+        check("stale: the header says how old the batch is and what expired",
+              re.match(r"\[a2a\] 2 messages arrived while you were working "
+                       r"\(oldest sent \d\d:\d\d UTC, 1h00m ago; 1 expired "
+                       r"message dropped unread\):", t) is not None, t[:300])
+        check("stale: every envelope says when it was sent",
+              t.count(' sent="') == 2, t[:400])
+        a = run(base, "allexpired")
+        check("all expired: no turn at all, and the message is acked",
+              not a.get("followups") and "x1" in a.get("acks", []),
+              str(a)[:300])
 
         i = run(base, "idle")
         f = i.get("followups", [])

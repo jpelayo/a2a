@@ -658,6 +658,10 @@ def envelope(m):
         attrs.append(f'broadcast_id="{esc(m["broadcast_id"])}"')
     attrs.append(f'audience="{esc(flat(m.get("audience")))}"')
     attrs.append(f'addressed="{esc(flat(m.get("addressed")))}"')
+    if m.get("ts"):
+        # When it was SENT, not when it reached this session: a message held
+        # back (a busy turn, a reconnect) otherwise reads as current.
+        attrs.append(f'sent="{iso_utc(m["ts"])}"')
     if m.get("expires_at"):
         # ISO-8601 in UTC, matching the other clients byte for byte. A raw
         # epoch float here is unreadable: an agent cannot tell a deadline a day

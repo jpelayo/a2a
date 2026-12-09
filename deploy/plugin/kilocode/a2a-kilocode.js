@@ -126,10 +126,32 @@ const BATCH_CHARS = 24 * 1024
 /** One hand-off from several envelopes. A single message is exactly its
  *  envelope; two or more get one line saying how many, then each, in arrival
  *  order. The same shape in every client. */
-function batchText(texts) {
-  if (texts.length === 1) return texts[0]
-  return `[a2a] ${texts.length} messages arrived while you were working:\n\n` +
-    texts.join("\n\n")
+// The header says how old the batch is and what expired on the way: a busy
+// session can hold the queue for hours, and the time the host stamps on the
+// message is when it was handed over, not when it was written. Fresh batches
+// (under a minute, nothing dropped) keep the plain header.
+function batchText(items, dropped = 0, now = Date.now()) {
+  items = items.map((i) => (typeof i === "string" ? { text: i } : i))
+  const notes = []
+  const ts = items.map((i) => i.ts).filter(Boolean)
+  if (ts.length) {
+    const oldest = Math.min(...ts)
+    if (now - oldest * 1000 >= 60_000)
+      notes.push(`oldest sent ${new Date(oldest * 1000).toISOString().slice(11, 16)} UTC, ${ago(now - oldest * 1000)} ago`)
+  }
+  if (dropped) notes.push(`${dropped} expired ${dropped === 1 ? "message" : "messages"} dropped unread`)
+  const texts = items.map((i) => i.text)
+  const head = notes.length ? ` (${notes.join("; ")})` : ""
+  if (texts.length === 1)
+    return notes.length ? `[a2a] 1 message${head}:\n\n${texts[0]}` : texts[0]
+  return `[a2a] ${texts.length} messages arrived while you were working${head}:\n\n` + texts.join("\n\n")
+}
+function ago(ms) {
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m`
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`
 }
 // A turn a2a started that Kilo cut short by reloading this plugin (it
 // disposes every instance on a config or auth change, aborting the running
@@ -285,6 +307,8 @@ function envelope(m) {
   //   addressed  who it was written for; EMPTY MEANS THE ROOM
   bits.push(`audience="${esc((m.audience || []).join(","))}"`)
   bits.push(`addressed="${esc((m.addressed || []).join(","))}"`)
+  // When it was written, always: it may be read long after.
+  if (m.ts) bits.push(`sent="${new Date(m.ts * 1000).toISOString()}"`)
   // Only when it is soon. A deadline a year out is the default and would be
   // noise on every message the agent reads.
   if (m.expires_at && m.expires_at * 1000 - Date.now() < 7 * 864e5)
@@ -1136,6 +1160,11 @@ async function core(host) {
     // never acked, so it waits here (or on the broker, after a restart) for
     // the project to be switched back on.
     if (injecting || queue.length === 0 || !ENABLED || stopped) return
+    // Expired while it waited: retired, and if that was everything, no turn.
+    if (dropExpired() && queue.length === 0) {
+      await flushAcks()
+      return
+    }
 
     // Events are the authority on which session is live — they fire for the
     // one the user is in. Listing is the fallback for before any event has
@@ -1177,13 +1206,14 @@ async function core(host) {
         // first and then refused was gone from the queue while its id stayed
         // in `seen`, so the broker's replay was skipped as "already injected"
         // and nothing showed it until the plugin reloaded.
-        if (await say(batchText(part.map((i) => i.text)), {}, target) === false) {
+        if (await say(batchText(part, dropped), {}, target) === false) {
           // Busy: left at the front, untouched and unacked. The idle event
           // at the end of the turn drains it.
           log("info", `holding ${queue.length} message(s) for ${target}`)
         } else {
           queue.splice(0, part.length)
           retryMs = RECONNECT_MS
+          dropped = 0
           const ids = part.map((i) => i.id).filter(Boolean)
           log("info", `injected ${part.length === 1
             ? part[0].id || "(status)"
@@ -1246,8 +1276,28 @@ async function core(host) {
     log("info", `acked ${ids.length} message(s)`)
   }
 
-  function push(text, id = "") {
-    queue.push({ text, id })
+  // Messages that expired while they waited in the queue, since the last
+  // batch the session took: the next batch's header says how many.
+  let dropped = 0
+  /** Retire what expired while it waited here. The broker never sends an
+   *  expired message, so this queue — held through a busy session's turns —
+   *  is the only place one can age past its deadline. Acked, so the broker
+   *  retires it too; never handed over as if it were current. */
+  function dropExpired(now = Date.now()) {
+    const gone = queue.filter((i) => i.expires_at && i.expires_at * 1000 <= now)
+    if (!gone.length) return 0
+    for (const i of gone) {
+      queue.splice(queue.indexOf(i), 1)
+      if (i.id) toAck.add(i.id)
+    }
+    dropped += gone.length
+    log("info", `dropped ${gone.length} expired message(s): ` +
+                gone.map((i) => i.id || "?").join(", "))
+    return gone.length
+  }
+
+  function push(text, id = "", ts = 0, expires_at = 0) {
+    queue.push({ text, id, ts, expires_at })
     drain()
   }
 
@@ -1343,7 +1393,7 @@ async function core(host) {
     pumpState.delivered++
     pumpState.last = `#${m.channel}/${m.sender}`
     log("info", `deliver #${m.channel} from ${m.sender}`)
-    push(envelope(m), m.id)
+    push(envelope(m), m.id, m.ts, m.expires_at)
     return true
   }
 

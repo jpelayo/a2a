@@ -870,7 +870,33 @@ def main() -> int:
                   "[a2a] 2 messages arrived while you were working:")
               and wait_for(lambda: {"f2", "f3"} <= set(broker.acked)),
               str(lines())[:300])
+        # Stale: one expired before the courier got to it (it can expire in
+        # this queue — a busy session, the brake, a retry), one sent long ago.
+        now = time.time()
+        old = now - 6300                   # 1h45m ago
+        broker.push(dict(msg("x1", "expired"), ts=now - 5,
+                         expires_at=now - 1))
+        broker.push(dict(msg("x2", "old one"), ts=old))
+        broker.push(dict(msg("x3", "fresh"), ts=now))
+        hhmm = time.strftime("%H:%M", time.gmtime(old))
+        stale = lines()[2]["text"] if wait_for(
+            lambda: len(lines()) == 3) else ""
+        check("an expired message is not handed over; the line says how old "
+              "the oldest is and that one expired",
+              stale.startswith(
+                  f"[a2a] 2 messages arrived while you were working (oldest "
+                  f"sent {hhmm} UTC, 1h45m ago; 1 expired message dropped "
+                  f"unread):")
+              and "expired</channel>" not in stale and "old one" in stale,
+              stale[:300])
+        check("every envelope says when it was sent",
+              stale.count(' sent="') == 2, stale[:400])
+        check("the expired one is acked unread, so the broker retires it",
+              wait_for(lambda: {"x1", "x2", "x3"} <= set(broker.acked)),
+              str(broker.acked))
         st = c.status()
+        check("the doctor counts it", st["push"].get("expired_dropped") == 1,
+              str(st["push"])[:300])
         check("doctor: route input_file, and push_host ok naming the file",
               st["push"]["route"] == "input_file"
               and st["push"]["input_file"] == str(inp)

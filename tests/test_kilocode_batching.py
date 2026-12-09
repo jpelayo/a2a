@@ -28,6 +28,7 @@ Needs node 22+. No broker, no database.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -168,6 +169,22 @@ if (job.name === "cap") {
   out.prompts = texts()
   out.acks = acks()
 }
+// Held through a turn: one expires while it waits, one was written an hour
+// ago. Only what is still current goes over, under a header that says so.
+if (job.name === "stale" || job.name === "allexpired") {
+  const h = await start()
+  busy()
+  const now = Date.now() / 1000
+  streams.at(-1).push({ ...msg("x1"), ts: now, expires_at: now + 1 })
+  if (job.name === "stale") {
+    streams.at(-1).push({ ...msg("o1"), ts: now - 3600 })
+    streams.at(-1).push({ ...msg("f1"), ts: now })
+  }
+  await wait(1600)
+  await idle(h)
+  out.prompts = texts()
+  out.acks = acks()
+}
 // Kilo's own order when it disposes mid-turn (its log, 2026-12-06): the turn
 // is aborted, session.error and session.idle reach this instance, and only
 // then is it unloaded, all within milliseconds. A human Esc is the same
@@ -267,7 +284,7 @@ def main() -> int:
         driver.write_text(DRIVER)
         jobs = []
         for name in ("burst", "one", "cap", "resume", "esc", "finished",
-                     "old", "other", "foreign"):
+                     "old", "other", "foreign", "stale", "allexpired"):
             home = base / name
             home.mkdir()
             jobs.append({"name": name, "script": str(scenario),
@@ -323,6 +340,25 @@ def main() -> int:
         check("cap: all 25 acked, none twice",
               sorted(c.get("acks", [])) == sorted(f"c{i}" for i in range(25)),
               str(c.get("acks")))
+
+        # --- stale and expired ------------------------------------------------
+        s = r.get("stale", {})
+        sp = [t for t in s.get("prompts", []) if "msg-" in t]
+        t = sp[0] if sp else ""
+        check("stale: a message that expired while held is not handed over, "
+              "and is acked (retired)",
+              len(sp) == 1 and "msg-x1" not in t and "x1" in s.get("acks", []),
+              f"{sp} {s.get('acks')}"[:400])
+        check("stale: the header says how old the batch is and what expired",
+              re.match(r"\[a2a\] 2 messages arrived while you were working "
+                       r"\(oldest sent \d\d:\d\d UTC, 1h00m ago; 1 expired "
+                       r"message dropped unread\):", t) is not None, t[:300])
+        check("stale: every envelope says when it was sent",
+              t.count(' sent="') == 2, t[:400])
+        a = r.get("allexpired", {})
+        check("all expired: no turn at all, and the message is acked",
+              not any("msg-" in p for p in a.get("prompts", []))
+              and "x1" in a.get("acks", []), str(a)[:300])
 
         # --- resume ----------------------------------------------------------
         rs = r.get("resume", {})

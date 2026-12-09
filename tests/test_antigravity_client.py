@@ -632,6 +632,28 @@ def main() -> int:
         out = c.call("a2a_inbox", conv="c-root")
         check("the next call hands over the third", 'id="m-big2"' in out)
 
+        # --- stale: expired while queued, and how old the rest is ----------------
+        sent_at = time.time() - 6420            # 1h47m ago
+        broker.push(dict(msg("m-aged", "still valid"), ts=sent_at))
+        check("a message sent long ago is queued",
+              wait_for(lambda: (box / "mail").read_text().startswith("1 new")),
+              (box / "mail").read_text())
+        broker.push(dict(msg("m-exp", "too late"), ts=sent_at,
+                         expires_at=time.time() - 5))
+        check("and one that expired while it waited",
+              wait_for(lambda: (box / "mail").read_text().startswith("2 new")),
+              (box / "mail").read_text())
+        out = c.call("a2a_inbox", conv="c-root")
+        check("a message that expired while queued is never handed over",
+              'id="m-exp"' not in out and "too late" not in out, out[-400:])
+        check("and is acked (retired) all the same",
+              wait_for(lambda: "m-exp" in broker.acked), str(broker.acked[-3:]))
+        check("the one still valid carries when it was SENT",
+              'id="m-aged"' in out and ' sent="' in out, out[-400:])
+        check("and the head says how old it is and that one expired unread",
+              "1h47m ago" in out and "1 expired message dropped unread" in out,
+              out[-400:])
+
         # --- an ack goes as the agent the message arrived for ------------------
         broker.push(msg("m-5"))
         wait_for(lambda: (box / "mail").read_text().startswith("1 new"))

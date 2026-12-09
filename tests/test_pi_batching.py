@@ -80,6 +80,10 @@ let stream = null
 const line = (id, text) => JSON.stringify(
   { id, channel: "ops", sender: "peer", text }) + "\n"
 const push = (...ids) => { for (const id of ids) stream.write(line(id, "msg-" + id)) }
+// A line with extra fields (ts, expires_at), epoch seconds as the broker sends.
+const pushMsg = (id, extra) => stream.write(JSON.stringify(
+  { id, channel: "ops", sender: "peer", text: "msg-" + id, ...extra }) + "\n")
+const nowS = () => Date.now() / 1000
 
 const server = http.createServer((req, res) => {
   if (req.url.startsWith("/stream")) {
@@ -250,6 +254,60 @@ def main() -> int:
           "together, within seconds",
           len(turns) == 1 and turns[0].startswith("[a2a] 2 messages"),
           str(out)[:300])
+
+    # --- held past its deadline: dropped unread, acked, said so -------------
+    out = run(tmp, "expired", """
+      await humanRun()
+      pushMsg("e1", { ts: nowS(), expires_at: nowS() + 1 })
+      pushMsg("f1", { ts: nowS() })
+      pushMsg("f2", { ts: nowS() })
+      await sleep(1600)
+      await settle()
+      await sleep(400)
+    """)
+    turns = out.get("turns", [])
+    t = turns[0] if turns else ""
+    check("a message that expired while held is not handed over",
+          len(turns) == 1 and "msg-e1" not in t and "msg-f1" in t
+          and "msg-f2" in t, str(out)[:400])
+    check("the header says it was dropped",
+          t.startswith("[a2a] 2 messages arrived while you were working "
+                       "(1 expired message dropped unread):"), t[:200])
+    check("and the expired one is acked, so the broker retires it",
+          {"e1", "f1", "f2"} <= set(out.get("acks", [])),
+          str(out.get("acks")))
+
+    out = run(tmp, "all-expired", """
+      await humanRun()
+      pushMsg("e1", { ts: nowS(), expires_at: nowS() + 1 })
+      await sleep(1600)
+      await settle()
+      await sleep(400)
+    """)
+    check("when everything held expired, no turn starts — but it is acked",
+          out.get("turns") == [] and "e1" in out.get("acks", []),
+          str(out)[:300])
+
+    # --- an old batch says how old --------------------------------------------
+    out = run(tmp, "old", """
+      await humanRun()
+      pushMsg("o1", { ts: nowS() - 7500 })
+      pushMsg("o2", { ts: nowS() - 60 })
+      await sleep(300)
+      await settle()
+      await sleep(400)
+    """)
+    turns = out.get("turns", [])
+    t = turns[0] if turns else ""
+    import re
+    check("an old batch says when its oldest was sent and how long ago",
+          re.match(r"\[a2a\] 2 messages arrived while you were working "
+                   r"\(oldest sent \d\d:\d\d UTC, 2h05m ago\):", t) is not None,
+          t[:200])
+    check("every envelope carries when it was sent",
+          t.count(' sent="') == 2 and re.search(
+              r'sent="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"', t) is not None,
+          t[:400])
 
     print()
     for f in fails:

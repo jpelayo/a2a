@@ -608,6 +608,10 @@ def envelope(m):
         attrs.append(f'broadcast_id="{esc(m["broadcast_id"])}"')
     attrs.append(f'audience="{esc(flat(m.get("audience")))}"')
     attrs.append(f'addressed="{esc(flat(m.get("addressed")))}"')
+    if m.get("ts"):
+        # When it was SENT. A batch handed over long after it arrived would
+        # otherwise read as current: the session's own clock is the hand-off.
+        attrs.append(f'sent="{iso_utc(m["ts"])}"')
     if m.get("expires_at"):
         # ISO-8601 in UTC, matching the other clients byte for byte. A raw
         # epoch float here is unreadable: an agent cannot tell a deadline a day
@@ -1069,7 +1073,10 @@ _state = {"connected": False, "delivered": 0, "last": "", "error": "",
           # last one shown there (so it is shown once, not per pump restart).
           "notice": "", "notice_shown": "",
           # The brake: on now, and how many times it has held frames back.
-          "brake_on": False, "braked": 0}
+          "brake_on": False, "braked": 0,
+          # Expired while queued here: acked unread (all told), and those
+          # the next delivered batch's header has yet to mention.
+          "expired_dropped": 0, "dropped_unshown": 0}
 # Set by the doctor (a2a_channel_status fix=true) for a connected but silent
 # stream; read on the stream's next line, and cleared whenever a connection
 # opens, so a request made before a reconnect never cuts the next one. NOT
@@ -1081,7 +1088,8 @@ _reconnect = threading.Event()
 # courier when something arrives.
 _mx = threading.Lock()
 _wake = threading.Event()
-_queue: list = []        # [(broker id, envelope text, label)], arrival order
+# [(broker id, envelope text, label, (sent ts, expires_at))], arrival order
+_queue: list = []
 _queued = set()          # broker ids in _queue, in _retry or in a frame
 _retry: list = []        # [(due time, [items])]
 _frames: dict = {}       # msgId -> frame record, see _new_frame
@@ -1091,14 +1099,43 @@ _turns: list = []        # when the session took a frame (`delivered`)
 FRAMES_KEPT = 200        # settled frames remembered for late receipts
 
 
-def batch_text(texts):
-    """One hand-off from several envelopes. A single message is exactly its
-    envelope; two or more get one line saying how many, then each, in arrival
-    order. The same shape in every client."""
+def _ago(secs):
+    """`45s`, `12m`, `1h47m` — how long ago, the same in every client."""
+    s = int(secs // 1)
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    return f"{m // 60}h{m % 60:02d}m"
+
+
+def batch_text(items, dropped=0, now=None):
+    """One hand-off from several envelopes, in arrival order. `items` are
+    envelope strings, or {"text", "ts"} dicts. A single fresh message is
+    exactly its envelope; otherwise one line first says how many, and — when
+    it matters — how old the oldest is (sent a minute or more ago) and how
+    many expired before they could be handed over. The same shape, byte for
+    byte, in every client."""
+    now = time.time() if now is None else now
+    items = [{"text": i} if isinstance(i, str) else i for i in items]
+    notes = []
+    sent = [i.get("ts") for i in items if i.get("ts")]
+    if sent:
+        oldest = min(sent)
+        if now - oldest >= 60:
+            notes.append(f"oldest sent {iso_utc(oldest)[11:16]} UTC, "
+                         f"{_ago(now - oldest)} ago")
+    if dropped:
+        notes.append(f"{dropped} expired "
+                     f"{'message' if dropped == 1 else 'messages'} "
+                     f"dropped unread")
+    texts = [i.get("text") or "" for i in items]
+    head = f" ({'; '.join(notes)})" if notes else ""
     if len(texts) == 1:
-        return texts[0]
-    return (f"[a2a] {len(texts)} messages arrived while you were working:\n\n"
-            + "\n\n".join(texts))
+        return f"[a2a] 1 message{head}:\n\n{texts[0]}" if notes else texts[0]
+    return (f"[a2a] {len(texts)} messages arrived while you were working"
+            f"{head}:\n\n" + "\n\n".join(texts))
 
 
 def flush_acks():
@@ -1181,11 +1218,11 @@ def _by_file(route, items, text):
     now = time.time()
     with _mx:
         _turns.append(now)
-        for mid, _, _ in items:
+        for mid, *_ in items:
             _queued.discard(mid)
     if items:
         with _ack_lock:
-            for mid, _, _ in items:
+            for mid, *_ in items:
                 _seen.add(mid)
                 _to_ack.add(mid)
         _state["delivered"] += len(items)
@@ -1286,11 +1323,11 @@ def _apply(mid, status, r):
     what = f"{len(items)} message(s)" if items else "a note"
     if status in ("delivered", "denied"):
         with _ack_lock:
-            for mid_, _, _ in items:
+            for mid_, *_ in items:
                 _seen.add(mid_)
                 _to_ack.add(mid_)
         with _mx:
-            for mid_, _, _ in items:
+            for mid_, *_ in items:
                 _queued.discard(mid_)
         if status == "delivered":
             _state["delivered"] += len(items)
@@ -1341,7 +1378,8 @@ def emit(line):
             _gather["first"] = now
         _gather["last"] = now
         _queue.append((mid, envelope(msg),
-                       f"{msg.get('channel')}/{msg.get('sender')}"))
+                       f"{msg.get('channel')}/{msg.get('sender')}",
+                       (msg.get("ts"), msg.get("expires_at"))))
     _wake.set()
 
 
@@ -1349,13 +1387,36 @@ def _drop_queue():
     """Let go of everything not yet sent: it stays unacked on the broker,
     which hands it over again on the next connection."""
     with _mx:
-        for mid, _, _ in _queue:
+        for mid, *_ in _queue:
             _queued.discard(mid)
         for _, items in _retry:
-            for mid, _, _ in items:
+            for mid, *_ in items:
                 _queued.discard(mid)
         _queue.clear()
         _retry.clear()
+
+
+def _drop_expired(now):
+    """Retire what expired while it waited here. The broker never hands over
+    an expired message, but one can expire in this queue (a busy session, the
+    brake, a retry): shown late it reads as current, so it is acked unread,
+    logged, and counted for the next batch's header instead."""
+    with _mx:
+        gone = [i for i in _queue if i[3][1] and i[3][1] <= now]
+        if not gone:
+            return
+        _queue[:] = [i for i in _queue if not (i[3][1] and i[3][1] <= now)]
+        for mid, *_ in gone:
+            _queued.discard(mid)
+    with _ack_lock:
+        for mid, *_ in gone:
+            _seen.add(mid)
+            _to_ack.add(mid)
+    _state["dropped_unshown"] += len(gone)
+    _state["expired_dropped"] += len(gone)
+    log(f"dropped {len(gone)} expired message(s): "
+        + ", ".join(i[0] for i in gone))
+    flush_acks()
 
 
 def _take():
@@ -1417,12 +1478,13 @@ def courier_tick():
             continue
         with _mx:
             _settle(f, "silent")
-            for mid, _, _ in f["items"]:
+            for mid, *_ in f["items"]:
                 _queued.discard(mid)
         _state["no_receipt"] += len(f["items"])
         log(f"no receipt for frame {f['id']} after {f['tries']} sends; "
             f"its {len(f['items'])} message(s) stay unacked on the broker")
     tidy_input(now)
+    _drop_expired(now)
     with _mx:
         if not _queue:
             return
@@ -1441,16 +1503,21 @@ def courier_tick():
         part = _take()
     # Only the messages: the brief is the MCP instructions (see handle), and
     # every turn should be one worth having.
-    text = batch_text([t for _, t, _ in part])
+    dropped = _state["dropped_unshown"]
+    text = batch_text([{"text": i[1], "ts": i[3][0]} for i in part],
+                      dropped, now)
     if route["path"]:
         if not _by_file(route, part, text):
             with _mx:
                 _queue[:0] = part
+        else:
+            _state["dropped_unshown"] -= dropped
         return
     f = _new_frame(part, text)
     with _mx:
         _frames[f["id"]] = f
     if _transmit(f):
+        _state["dropped_unshown"] -= dropped
         return
     with _mx:
         _frames.pop(f["id"], None)
@@ -2301,6 +2368,8 @@ def _status(a):
             "in_flight": in_flight,
             "held_in_peers": held,
             "no_receipt": _state["no_receipt"],
+            # Expired while they waited here: acked unread, never shown.
+            "expired_dropped": _state["expired_dropped"],
             "receipts": receipts,
             # At most `limit` turns; `holding` while it keeps messages back
             # (they wait unacked and go as one frame), `times` it has.

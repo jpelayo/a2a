@@ -230,6 +230,7 @@ interface Msg {
   text?: string;
   kind?: string;
   broadcast_id?: string;
+  ts?: number;
   expires_at?: number;
   audience?: string[];
   addressed?: string[];
@@ -272,6 +273,10 @@ function envelope(m: Msg): string {
   //   addressed  who it was written for; EMPTY MEANS THE ROOM
   bits.push(`audience="${esc((m.audience || []).join(","))}"`);
   bits.push(`addressed="${esc((m.addressed || []).join(","))}"`);
+  // When it was SENT. A message can wait a long time before the agent reads
+  // it (held through a long turn), and the host's own timestamp is the
+  // hand-off, not the authorship.
+  if (m.ts) bits.push(`sent="${new Date(m.ts * 1000).toISOString()}"`);
   // Only when it is soon: the default is a year, and printing that on every
   // message would be noise.
   if (m.expires_at && m.expires_at * 1000 - Date.now() < 7 * 864e5)
@@ -285,13 +290,36 @@ function envelope(m: Msg): string {
 const BATCH_MAX = 20;
 const BATCH_CHARS = 24 * 1024;
 
-/** One hand-off from several envelopes. A single message is exactly its
+/** One hand-off from several envelopes. A single fresh message is exactly its
  *  envelope; two or more get one line saying how many, then each, in arrival
- *  order. The same shape in every client. */
-function batchText(texts: string[]): string {
-  if (texts.length === 1) return texts[0];
-  return `[a2a] ${texts.length} messages arrived while you were working:\n\n` +
-    texts.join("\n\n");
+ *  order. The line also says when the oldest was sent, once that is a minute
+ *  or more ago, and how many expired while held and were dropped unread — a
+ *  batch must not look current when it is not. The same shape in every
+ *  client. */
+type BatchItem = string | { text: string; ts?: number };
+function batchText(items: BatchItem[], dropped = 0, now = Date.now()): string {
+  const list = items.map((i) => (typeof i === "string" ? { text: i } : i)) as
+    { text: string; ts?: number }[];
+  const notes: string[] = [];
+  const ts = list.map((i) => i.ts).filter(Boolean) as number[];
+  if (ts.length) {
+    const oldest = Math.min(...ts);
+    if (now - oldest * 1000 >= 60_000)
+      notes.push(`oldest sent ${new Date(oldest * 1000).toISOString().slice(11, 16)} UTC, ${ago(now - oldest * 1000)} ago`);
+  }
+  if (dropped) notes.push(`${dropped} expired ${dropped === 1 ? "message" : "messages"} dropped unread`);
+  const texts = list.map((i) => i.text);
+  const head = notes.length ? ` (${notes.join("; ")})` : "";
+  if (texts.length === 1)
+    return notes.length ? `[a2a] 1 message${head}:\n\n${texts[0]}` : texts[0];
+  return `[a2a] ${texts.length} messages arrived while you were working${head}:\n\n` + texts.join("\n\n");
+}
+function ago(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -715,10 +743,10 @@ export default function (pi: ExtensionAPI) {
    *  message before it reaches the provider. The human does — `display: true`
    *  renders it in Pi's own labelled block, so channel traffic stops looking
    *  like something they typed. */
-  function handOff(text: string, ids: string[] = []) {
+  function handOff(text: string, ids: string[] = []): boolean {
     // Stopped: this instance's `pi` is stale and throws. Not ours to deliver
     // any more — left unacked, the replacement's catch-up hands it over.
-    if (stopped) return;
+    if (stopped) return false;
     const fresh = !briefed;
     const body = briefed ? text : `${instructions(name)}\n\n${text}`;
     briefed = true;
@@ -736,7 +764,7 @@ export default function (pi: ExtensionAPI) {
       // Should not happen — the branch it takes cannot throw — but a client
       // that dies here would go silent for the session.
       log(`could not hand over to the session: ${e}`);
-      return;
+      return false;
     }
     // A turn was asked for, so Pi is busy from here until agent_settled —
     // whether or not this Pi offers ctx.isIdle() to say so.
@@ -750,13 +778,41 @@ export default function (pi: ExtensionAPI) {
     // remember ack_messages is how an inbox fills up forever.
     for (const id of ids) toAck.add(id);
     void flushAcks();
+    return true;
   }
 
   // --- holding while Pi works -----------------------------------------------
   // Messages that arrived while Pi was busy, not yet handed over and NOT
   // acked: a quit or reload leaves them on the broker, whose replay brings
   // them to the next instance.
-  const held: { text: string; id?: string }[] = [];
+  type Held = { text: string; id?: string; ts?: number; expires_at?: number };
+  const held: Held[] = [];
+  // Held messages that expired before they could be handed over: acked
+  // (retired) and dropped unread, and said so in the next hand-off's header.
+  let dropped = 0;
+
+  /** Take every held message whose deadline has passed out of `held`: acked,
+   *  so the broker retires it, and counted for the next header. Acting on an
+   *  expired message is worse than not acting — that is what expiry means. */
+  function dropExpired() {
+    const now = Date.now();
+    const gone: string[] = [];
+    let n = 0;
+    for (let i = held.length - 1; i >= 0; i--) {
+      const h = held[i];
+      if (h.expires_at && h.expires_at * 1000 <= now) {
+        held.splice(i, 1);
+        n++;
+        if (h.id) {
+          gone.unshift(h.id);
+          toAck.add(h.id);
+        }
+      }
+    }
+    if (!n) return;
+    dropped += n;
+    log(`dropped ${n} expired message(s): ${gone.join(", ") || "(no id)"}`);
+  }
   // Busy, as far as events say: agent_start, or a turn this client asked for,
   // until agent_settled (Pi's final idle: no retry, compaction or queued
   // continuation left). ctx.isIdle() is asked first where Pi provides it.
@@ -806,7 +862,12 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (busy()) return;
-    const part: { text: string; id?: string }[] = [];
+    dropExpired();
+    if (!held.length) {
+      void flushAcks();
+      return;
+    }
+    const part: Held[] = [];
     let chars = 0;
     while (held.length && part.length < BATCH_MAX) {
       const n = held[0].text.length;
@@ -816,8 +877,9 @@ export default function (pi: ExtensionAPI) {
     }
     log(`handing over ${part.length} held message(s) as one` +
         (held.length ? `; ${held.length} more after this turn` : ""));
-    handOff(batchText(part.map((h) => h.text)),
-            part.map((h) => h.id).filter((id): id is string => !!id));
+    if (handOff(batchText(part, dropped),
+                part.map((h) => h.id).filter((id): id is string => !!id)))
+      dropped = 0;
   }
 
   // A safety net, only while something is held: an idle Pi whose settle event
@@ -844,7 +906,8 @@ export default function (pi: ExtensionAPI) {
   let humanTurnSince = 0;
   const HUMAN_TURN_CEILING_MS = 10_000;
 
-  function deliver(text: string, id?: string) {
+  function deliver(text: string, id?: string, ts?: number,
+                   expires_at?: number) {
     // An input that was handled or aborted may never reach agent_start, so
     // the flag has a ceiling as well as an event to clear it. Left latched it
     // would quietly stop every message from starting a turn.
@@ -856,13 +919,16 @@ export default function (pi: ExtensionAPI) {
     // the run settles. Each one handed to Pi's queue now would be a turn of
     // its own afterwards.
     if (busy() || held.length) {
-      held.push({ text, id });
+      held.push({ text, id, ts, expires_at });
       log(`holding ${held.length} message(s) until Pi settles`);
       watchHeld();
       flushHeld();          // a no-op while busy; drains a backlog when idle
       return;
     }
-    handOff(text, id ? [id] : []);
+    // Straight through: the header only when it says something (an old
+    // message from the broker's backlog, or drops still unreported).
+    if (handOff(batchText([{ text, ts }], dropped), id ? [id] : []))
+      dropped = 0;
   }
 
   /** Say so, once, if this install is older than what the broker serves.
@@ -1039,7 +1105,7 @@ export default function (pi: ExtensionAPI) {
     pumpState.delivered++;
     pumpState.last = `#${m.channel}/${m.sender}`;
     log(`deliver #${m.channel} from ${m.sender}`);
-    deliver(envelope(m), m.id);
+    deliver(envelope(m), m.id, m.ts, m.expires_at);
     return true;
   }
 

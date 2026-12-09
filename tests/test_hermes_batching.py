@@ -131,6 +131,44 @@ def main() -> int:
     th.stop(ctx)
     fb.close()
 
+    # --- stale: expired while held, and an old batch says how old ----------
+    # The broker never hands over an expired message, but one can expire
+    # while held here; shown late it reads as current.
+    fb = th.FakeBroker()
+    mod = th.load(fb.url)
+    ctx = th.Ctx("bot", config=th.ON)
+    th.start(mod, ctx)
+    inst = th.ctx_inst(ctx)
+    th.until(lambda: inst.state["connected"], 3)
+    ctx.turn(th.GROUP, "s1", "q", end=False)
+    now = time.time()
+    old = now - 6300                       # 1h45m ago
+    fb.live.put(dict(th.msg("x1", "msg-x1"), ts=now, expires_at=now + 1.0))
+    fb.live.put(dict(th.msg("x2", "msg-x2"), ts=old))
+    fb.live.put(dict(th.msg("x3", "msg-x3"), ts=now))
+    time.sleep(1.6)
+    ctx.end_turn(th.GROUP, "s1")
+    check("the held batch goes over when the turn ends",
+          th.until(lambda: len(texts(ctx)) == 1, 3), str(ctx.injected)[:300])
+    t = texts(ctx)[0] if texts(ctx) else ""
+    hhmm = mod.iso_utc(old)[11:16]
+    check("the one that expired while held is not in it",
+          "msg-x1" not in t and "msg-x2" in t and "msg-x3" in t, t[:400])
+    check("its header says how old the oldest is and that one expired",
+          t.startswith(f"[a2a] 2 messages arrived while you were working "
+                       f"(oldest sent {hhmm} UTC, 1h45m ago; 1 expired "
+                       f"message dropped unread):"), t[:200])
+    check("every envelope says when it was sent",
+          f'sent="{mod.iso_utc(old)}"' in t and t.count(' sent="') == 2,
+          t[:400])
+    check("the expired one is acked unread, so the broker retires it",
+          th.until(lambda: "x1" in fb.acked, 3), str(fb.acked))
+    st = ctx.call("a2a_channel_status", th.ALICE)
+    check("and the doctor counts it",
+          st["push"].get("expired_dropped") == 1, str(st["push"])[:300])
+    th.stop(ctx)
+    fb.close()
+
     # --- a quit while holding ------------------------------------------------
     fb = th.FakeBroker()
     mod = th.load(fb.url)

@@ -78,7 +78,7 @@ const streamBody = () => new ReadableStream({
   start(c) {
     c.enqueue(new TextEncoder().encode(JSON.stringify({
       id: "m1", channel: "advisory", sender: "peer",
-      text: "does the root get this?", ts: 1, kind: "channel",
+      text: "does the root get this?", ts: Date.now() / 1000, kind: "channel",
     }) + "\\n"))
     // never close: a real stream stays open
   },
