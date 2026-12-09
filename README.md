@@ -642,9 +642,10 @@ id unless given `name`.
 **An agent renames itself whenever it likes** — ask it to, or let it choose.
 The rename writes both sides, the broker row and the local store, and
 everything pending follows it. If the name already exists and is yours, it is simply adopted; nothing is
-renamed. Renames apply to the push channel at once and to the tools in the
-**next session** (`/reload-plugins` keeps live connections, so it will not pick
-them up).
+renamed. Renames apply at once, to the push channel and to the tools. Claude
+Code's tools keep the name they connected with, so the broker follows them: a
+request from the same client key under a name that client went by acts as its
+current one. Another client sending that name is not followed.
 
 **Two clients in one directory** start with the same default id. Since 0.5.0
 that no longer means a shared inbox: the first client to connect owns the

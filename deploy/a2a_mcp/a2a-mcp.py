@@ -611,6 +611,10 @@ CREATE TABLE IF NOT EXISTS agents (
 -- (see the plugins' identity store), so a rename is theirs to record; a
 -- server-side redirect would capture every other client sending the old id and
 -- silently merge two sessions into one identity.
+--
+-- The one exception is client_agents, below, and it is not an alias: it is
+-- keyed by the CLIENT, never by the old name, so no other client can ever be
+-- captured by it. See _follow_client.
 
 CREATE TABLE IF NOT EXISTS channels (
   station_id  VARCHAR(64)  NOT NULL,
@@ -832,6 +836,24 @@ CREATE TABLE IF NOT EXISTS station_links (
   KEY idx_links_b (station_b),
   FOREIGN KEY (station_a) REFERENCES stations(station_id) ON DELETE CASCADE,
   FOREIGN KEY (station_b) REFERENCES stations(station_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;""",
+    """
+-- Which agent each client (sha256 of its X-A2A-Client key) goes by NOW, and
+-- the few names it went by before (`was`, a JSON list, newest first, at most
+-- 8). Written by a rename of an agent a client holds, and when a client's
+-- /stream connects under a new name. Read by _follow_client: Claude Code
+-- builds the tools' X-A2A-Agent header once per connection, so after
+-- rename_me the tools keep sending the old name until a reconnect; this lets
+-- their next call act as the new one. ONE row per client key, overwritten:
+-- never larger than the number of harness-directories. Checked against
+-- `agents` on every use, so a row left behind by a removed or moved agent
+-- does nothing.
+CREATE TABLE IF NOT EXISTS client_agents (
+  client_hash  VARCHAR(64)  NOT NULL,
+  agent_id     VARCHAR(128) NOT NULL,
+  was          LONGTEXT     NOT NULL DEFAULT ('[]'),
+  updated_at   DOUBLE       NOT NULL,
+  PRIMARY KEY (client_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;""",
     """
 -- The doctor's LAST finding per agent (a client's a2a_channel_status, which
@@ -1613,6 +1635,115 @@ def resolve_request_station(auth: dict, agent_id: str,
         except Exception:
             pass
     return row["station_id"]
+
+
+# --- following a client's rename ---------------------------------------------
+# Claude Code's a2a tools are an HTTP MCP connection whose X-A2A-Agent header
+# is built ONCE, when it connects (headersHelper), so after rename_me the tools
+# keep sending the old name until a reconnect, and every call failed as an
+# unknown agent. The client key does not change with a rename, so the broker
+# can tell that a request is the same client — and nothing else can: the old
+# name is never looked up, only this client's own row.
+
+CLIENT_WAS_KEPT = 8
+
+
+def _was_list(raw) -> list[str]:
+    try:
+        was = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [w for w in was if isinstance(w, str) and w] if isinstance(
+        was, list) else []
+
+
+def _note_client_agent(client: str | None, agent_id: str,
+                       before: str = "") -> None:
+    """Record that `client` now goes by `agent_id`; the name it went by
+    (and `before`, the name a rename left) join its `was`. Never raises."""
+    if not client or not agent_id:
+        return
+    try:
+        row = CONN.execute(
+            "SELECT agent_id, was FROM client_agents WHERE client_hash = %s",
+            (client,),
+        ).fetchone()
+        if row and row["agent_id"] == agent_id and not before:
+            return                  # a reconnect under the same name
+        was = _was_list((row or {}).get("was"))
+        prior = [before, (row or {}).get("agent_id") or ""]
+        was = [w for w in dict.fromkeys(prior + was)
+               if w and w != agent_id][:CLIENT_WAS_KEPT]
+        CONN.execute(
+            "INSERT INTO client_agents (client_hash, agent_id, was, "
+            "updated_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+            "agent_id = VALUES(agent_id), was = VALUES(was), "
+            "updated_at = VALUES(updated_at)",
+            (client, agent_id, json.dumps(was), time.time()),
+        )
+    except Exception as e:
+        log(f"client_agents write failed: {e!r}", level="WARN")
+
+
+_followed: set[tuple[str, str, str]] = set()
+
+
+def _follow_client(auth: dict, agent_id: str, client: str | None) -> str:
+    """The agent a request acts as: `agent_id`, unless its client moved on.
+
+    Followed only when ALL of these hold, else `agent_id` unchanged:
+      - the request carries a client key, that client's row in
+        client_agents names another agent, `now`, and the name sent is one
+        this client went by before it (`was`);
+      - `now` exists, once, in a station this token is granted, and is held
+        by THIS client (and by this token, or no token yet);
+      - the name sent is unknown, or is another agent held by this same
+        client and token.
+    So an agent held by anyone else is never captured, a client that sends
+    its current name is untouched, and a name it has only asked for
+    (propose_me) is not mistaken for an old one. Never raises.
+    """
+    if not client or not agent_id:
+        return agent_id
+    try:
+        row = CONN.execute(
+            "SELECT agent_id, was FROM client_agents WHERE client_hash = %s",
+            (client,),
+        ).fetchone()
+        now = (row or {}).get("agent_id")
+        granted = auth.get("stations") or []
+        if (not now or now == agent_id or not granted
+                or agent_id not in _was_list(row.get("was"))):
+            return agent_id
+        ph = ",".join(["%s"] * len(granted))
+        rows = CONN.execute(
+            f"SELECT agent_id, station_id, owner_token_hash, owner_client_hash "
+            f"FROM agents WHERE agent_id IN (%s, %s) AND station_id IN ({ph})",
+            [agent_id, now, *granted],
+        ).fetchall()
+    except Exception as e:
+        log(f"client follow lookup failed: {e!r}", level="WARN")
+        return agent_id
+
+    def ours(r: dict) -> bool:
+        tok = r.get("owner_token_hash")
+        return (r.get("owner_client_hash") == client
+                and (not tok or tok == auth.get("token_hash")))
+
+    target = [r for r in rows if r["agent_id"] == now]
+    if len(target) != 1 or not ours(target[0]):
+        return agent_id
+    sent = [r for r in rows if r["agent_id"] == agent_id]
+    if not all(ours(r) for r in sent):
+        return agent_id
+    seen = (client, agent_id, now)
+    if seen not in _followed:
+        _followed.add(seen)
+        log(f"client.follow: client {client[:8]} sent {agent_id!r}, which it "
+            f"no longer goes by — acting as {now!r}",
+            station=_station_name(target[0]["station_id"]), actor=now,
+            event="client.follow")
+    return now
 
 
 # /stream wakeups, keyed by station. post_to_channel signals every attached
@@ -3789,6 +3920,11 @@ class AgentRegistry:
         ).fetchone():
             raise KeyError(f"agent {agent_id!r} not found in {st['name']}")
         renaming = new_id != agent_id
+        held_by = (CONN.execute(
+            "SELECT owner_client_hash FROM agents "
+            "WHERE station_id = %s AND agent_id = %s",
+            (sid, agent_id),
+        ).fetchone() or {}).get("owner_client_hash")
         if renaming and CONN.execute(
             "SELECT 1 FROM agents WHERE station_id = %s AND agent_id = %s",
             (sid, new_id),
@@ -3849,6 +3985,11 @@ class AgentRegistry:
                         (f"{new_id}@{st['name']}", other,
                          f"{agent_id}@{st['name']}"),
                     )
+        if renaming:
+            # The client that holds it now goes by the new name, so its
+            # tools' next call follows even with the old header (see
+            # _follow_client) — an operator's rename included.
+            _note_client_agent(held_by, new_id, agent_id)
         return {"agent_id": new_id, "was": agent_id,
                 "station_id": sid, "renamed": renaming}
 
@@ -6320,9 +6461,13 @@ class AuthMiddleware:
 
         sid: str | None = None
         denial: str | None = None
-        # The id arrives as-is and is matched as-is. Nothing is resolved or
-        # redirected here: an agent has one name, and the client that owns it
-        # is the thing that decides what to send.
+        # The id arrives as-is and is matched as-is — with one exception, keyed
+        # by the CLIENT, not the name: a client that renamed itself is followed
+        # to its new name (_follow_client), because Claude Code's tools keep
+        # the header they connected with. Never on /stream, which serves
+        # exactly the agent it was asked for.
+        if agent and client and path != "/stream":
+            agent = _follow_client(auth, agent, client)
         if agent:
             # The agent selects the tenant: it must exist, sit in a granted
             # station, and not be pinned to a different token. A failure here
@@ -6902,6 +7047,12 @@ def build_app() -> Starlette:
             raise NotYou(
                 f"this request was authorised as {me!r}, so it cannot stream "
                 f"{agent_id!r}")
+        # The name this client streams as is the name it goes by: its other
+        # requests follow it there (_follow_client). This is what covers
+        # rename_me adopting an agent it already held, where nothing is
+        # renamed on the broker.
+        if agent_id and client and not AUTH_DISABLED:
+            await _db(lambda: _note_client_agent(client, agent_id))
         json_mode = request.query_params.get("format") == "json"
         since_param = request.query_params.get("since")
         use_server_cursor = since_param is None

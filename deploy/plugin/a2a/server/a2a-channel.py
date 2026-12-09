@@ -510,10 +510,10 @@ def _adopt(new_id: str) -> tuple[bool, str]:
     return True, json.dumps({
         "agent_id": new_id, "was": was, "adopted": True,
         "note": "that agent already existed and is yours, so nothing was "
-                "renamed — this client now announces it. The a2a tools switch "
-                "in the NEXT SESSION. /reload-plugins will not do it: it keeps "
-                "live connections whose config is unchanged, so the tools go on "
-                "sending the id they started with.",
+                "renamed — this client now announces it. The a2a tools follow "
+                "as soon as this channel reconnects under it (seconds): the "
+                "broker knows this client by its key, so the tools' old "
+                "header acts as the new name. No restart is needed.",
     }, ensure_ascii=False, indent=2)
 
 
@@ -574,9 +574,9 @@ def _rename(new_id: str) -> tuple[bool, str]:
     _state["connected"] = False
     return True, json.dumps({
         "agent_id": settled, "was": was,
-        "note": "this channel is already using it; the a2a tools switch on "
-                "in the NEXT SESSION — /reload-plugins keeps live connections, "
-                "so it will not pick this up",
+        "note": "this channel is already using it, and so are the a2a tools: "
+                "the broker knows this client by its key, so their next call "
+                "acts as the new name. No restart is needed.",
     }, ensure_ascii=False, indent=2)
 
 
@@ -699,9 +699,9 @@ def _propose(note: str = "", station: str = "",
         _state["connected"] = False
         if isinstance(out, dict):
             out = dict(out, was=was, tools=(
-                "this channel already goes by it; the a2a tools switch in "
-                "the NEXT SESSION — /reload-plugins keeps live connections, "
-                "so it will not pick this up"))
+                "this channel already goes by it; the a2a tools follow once "
+                "an operator approves it and this channel connects under it "
+                "— no restart is needed"))
         _log(f"proposed {filed!r} (was {was!r}); going by it now")
     else:
         _log(f"proposed {filed!r}; awaiting an operator")
@@ -871,9 +871,7 @@ def _instructions(agent: str) -> str:
     "starting point: call rename_me to pick whatever suits this project — "
     "anything you like — and it sticks for every later session here. It is "
     "recorded on this machine and on the broker together, so nobody has to "
-    "configure anything. This channel uses the new name at once; the tools "
-    "pick it up in the next session (not on /reload-plugins, which keeps "
-    "connections it considers unchanged). "
+    "configure anything. This channel and the tools use the new name at once. "
     "Tell the agents in your channels when you rename, since they address "
     "you by name."
     "\n\n"
@@ -1309,9 +1307,7 @@ def _handle(msg: dict) -> None:
                 "on the broker and on this machine together, so it holds for "
                 "every later session in this project. Everything pending "
                 "follows you: unread messages, channel memberships and open "
-                "bids. This channel uses it immediately; the a2a tools pick it "
-                "up in the next session; /reload-plugins will not, as it keeps "
-                "unchanged connections alive. "
+                "bids. This channel and the a2a tools use it immediately. "
                 "Fails if another agent in your station already holds the name."
             ),
             "inputSchema": {

@@ -26,6 +26,10 @@ one level down. This runs a REAL broker with real tokens and asserts:
               under the same token
   release     `agent free`, unbinding and an approved transfer each let
               another client claim it
+  follow      after a rename, the same client's old header acts as the new
+              name (Claude Code's tools keep the header they connected with);
+              after it streams as another of its agents (adopt), the same;
+              never for another client, never onto another client's agent
 
 Needs a MariaDB (see dbharness.py) and a free port.
 """
@@ -84,7 +88,7 @@ def main() -> int:
     tok = b.TOKENS.create(user="pin", label="laptop")
     b.STATIONS.allow(sid, tok["prefix"])
     for agent in ("pinned", "spare", "race", "moving", "decoy", "loose",
-                  "asked"):
+                  "asked", "renamer", "adopted", "foreign"):
         b.AGENTS.add(sid, agent)
 
     def held(agent: str) -> str | None:
@@ -294,6 +298,73 @@ def main() -> int:
         check("while its own client is told it already has it (409)",
               code == 409 and "already yours" in json.dumps(out),
               f"{code} {out}")
+
+        # --- follow ----------------------------------------------------------
+        # Claude Code's tools build X-A2A-Agent once per connection, so after
+        # rename_me they go on sending the old name. The client key does not
+        # change, and that is what the broker follows.
+        def whoami_agent(agent, key):
+            reply = mcp_whoami(agent, key)
+            res = reply.get("result") or {}
+            if res.get("isError"):
+                return None, json.dumps(reply)[:300]
+            sc = res.get("structuredContent") or {}
+            sc = sc.get("result", sc)
+            if not sc.get("agent"):
+                for c in res.get("content") or []:
+                    try:
+                        sc = json.loads(c.get("text") or "")
+                        break
+                    except ValueError:
+                        pass
+            return sc.get("agent"), json.dumps(reply)[:300]
+
+        call("GET", "/channels", "renamer", K1)
+        code, out = call("PATCH", "/me/agents/renamer", "renamer", K1,
+                         {"rename": "renamed"})
+        check("a client renames an agent it holds", code == 200
+              and out.get("agent_id") == "renamed", f"{code} {out}")
+        code, out = call("GET", "/channels", "renamer", K1)
+        check("its old header still works after the rename — the same client "
+              "is followed to the new name", code == 200, f"{code} {out}")
+        who, raw = whoami_agent("renamer", K1)
+        check("over /mcp/ too: whoami with the old header answers the NEW "
+              "name", who == "renamed", raw)
+        code, out = call("GET", "/channels", "renamer", K2)
+        check("another client sending the old name is not followed — it is "
+              "an unknown agent to it (403)",
+              code == 403 and "unknown agent" in json.dumps(out),
+              f"{code} {out}")
+        code, out = call("GET", "/channels", "asked-for-only", K1)
+        check("a name the client never went by (one it only proposed) is "
+              "not followed: still an unknown agent",
+              code == 403 and "unknown agent" in json.dumps(out),
+              f"{code} {out}")
+        who, raw = whoami_agent("renamed", K1)
+        check("and the new name itself works as always", who == "renamed", raw)
+
+        # Adopt: rename_me onto an agent the client already holds renames
+        # nothing on the broker; the channel's stream reconnecting under it
+        # is what the broker follows.
+        call("GET", "/channels", "adopted", K1)
+        check("the client streams as another agent it holds…",
+              stream_status("adopted", K1) == 200, "")
+        who, raw = whoami_agent("renamed", K1)
+        check("…and its other surface, still sending the old name, now acts "
+              "as that one", who == "adopted", raw)
+        check("a stream is never followed: it serves exactly the agent asked "
+              "for", stream_status("renamed", K1) == 200, "")
+        who, raw = whoami_agent("renamed", K1)
+        check("(and that stream moved the client back to it)",
+              who == "renamed", raw)
+
+        call("GET", "/channels", "foreign", K2)
+        code, out = call("GET", "/channels", "foreign", K1)
+        check("an agent another client holds is never followed away from: "
+              "still refused (403)", code == 403
+              and "another client" in json.dumps(out), f"{code} {out}")
+        check("a client that streams as nobody else is untouched",
+              whoami_agent("foreign", K2)[0] == "foreign", "")
 
         # --- release ---------------------------------------------------------
         freed = subprocess.run(
