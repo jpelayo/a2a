@@ -64,7 +64,10 @@ globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url))
   calls.push({ path: u.pathname, body: init.body ? JSON.parse(init.body) : null })
   if (u.pathname === "/me") return ok({ agent: KEY, registered: true, stations: ["s"] })
-  if (u.pathname === "/channels") return ok({ channels: [] })
+  if (u.pathname === "/channels") {
+    if (MODE === "v1-midexpire") await wait(2000)
+    return ok({ channels: [] })
+  }
   if (u.pathname === "/stream") {
     const queue = []
     let wake = null
@@ -99,7 +102,32 @@ let status = {}
 const mod = await import(%(module)s)
 const out = {}
 
-if (MODE.startsWith("v1")) {
+if (MODE === "v1-midexpire") {
+  // The startup brief is slow (its channel list takes 2 s), and the only
+  // message arrives while it runs and expires 1 s later: still current when
+  // drain() starts, expired once the brief it waits on is done. It must not
+  // go over.
+  process.env.A2A_READ_ON_INIT = "1"
+  const logs = []
+  const session = {
+    list: async () => ({ data: [{ id: "ses_x", directory: project, time: { updated: 1 } }] }),
+    promptAsync: async (a) => {
+      prompts.push(a?.body?.parts?.[0]?.text || "")
+      return {}
+    },
+    status: async () => ({ data: {} }),
+  }
+  const client = { app: { log: async (a) => { logs.push(a?.body?.message || "") } }, session }
+  await mod.default.server({ client, directory: project })
+  while (!streams.length || !logs.some((l) => l.startsWith("startup brief")))
+    await wait(20)
+  const now = Date.now() / 1000
+  streams.at(-1).push({ ...msg("x1"), ts: now, expires_at: now + 1 })
+  await wait(4000)
+  out.prompts = [...prompts]
+  out.acks = acks()
+}
+if (MODE.startsWith("v1") && MODE !== "v1-midexpire") {
   const session = {
     list: async () => ({ data: [{ id: "ses_x", directory: project, time: { updated: 1 } }] }),
     promptAsync: async (a) => {
@@ -230,6 +258,11 @@ def main() -> int:
         check("all expired: no turn at all, and the message is acked",
               not any("msg-" in p for p in a.get("prompts", []))
               and "x1" in a.get("acks", []), str(a)[:300])
+        me = run(base, "v1-midexpire")
+        check("expired while the startup brief ran: checked again "
+              "right before it goes, so not handed over, and acked",
+              not any("msg-x1" in p for p in me.get("prompts", []))
+              and "x1" in me.get("acks", []), str(me)[:300])
 
         v2 = run(base, "v2")
         ps = v2.get("prompts", [])

@@ -76,7 +76,10 @@ globalThis.fetch = async (url, init = {}) => {
                body: init.body ? JSON.parse(init.body) : null })
   if (u.pathname === "/me") return ok({ agent: KEY, registered: true, stations: ["s"] })
   if (u.pathname === "/healthz") return ok({ ok: true, clients: "0" })
-  if (u.pathname === "/channels") return ok({ channels: [] })
+  if (u.pathname === "/channels") {
+    if (job.name === "midexpire") await wait(2000)
+    return ok({ channels: [] })
+  }
   if (u.pathname === "/stream") {
     const queue = []
     let wake = null
@@ -107,8 +110,9 @@ const acks = () => calls.filter((c) => c.path === "/ack").flatMap((c) => c.body?
 // --- fake Kilo SDK client -----------------------------------------------------
 const prompts = []
 let status = {}
+const logs = []
 const client = {
-  app: { log: async () => {} },
+  app: { log: async (a) => { logs.push(a?.body?.message || "") } },
   session: {
     list: async () => ({ data: [{ id: "ses_x", directory: project, time: { updated: 1 } }] }),
     status: async () => ({ data: status }),
@@ -184,6 +188,21 @@ if (job.name === "stale" || job.name === "allexpired") {
   await idle(h)
   out.prompts = texts()
   out.acks = acks()
+}
+// The startup brief is slow (its channel list takes 2 s) and the only message
+// arrives while it runs and expires 1 s later: current when drain() starts,
+// expired once the brief it waits on is done.
+if (job.name === "midexpire") {
+  process.env.A2A_READ_ON_INIT = "1"
+  const h = await mod.default.server({ client, directory: project })
+  while (!streams.length || !logs.some((l) => l.startsWith("startup brief")))
+    await wait(20)
+  const now = Date.now() / 1000
+  streams.at(-1).push({ ...msg("x1"), ts: now, expires_at: now + 1 })
+  await wait(4000)
+  out.prompts = texts()
+  out.acks = acks()
+  h.dispose()
 }
 // Kilo's own order when it disposes mid-turn (its log, 2026-12-06): the turn
 // is aborted, session.error and session.idle reach this instance, and only
@@ -284,7 +303,8 @@ def main() -> int:
         driver.write_text(DRIVER)
         jobs = []
         for name in ("burst", "one", "cap", "resume", "esc", "finished",
-                     "old", "other", "foreign", "stale", "allexpired"):
+                     "old", "other", "foreign", "stale", "allexpired",
+                     "midexpire"):
             home = base / name
             home.mkdir()
             jobs.append({"name": name, "script": str(scenario),
@@ -359,6 +379,11 @@ def main() -> int:
         check("all expired: no turn at all, and the message is acked",
               not any("msg-" in p for p in a.get("prompts", []))
               and "x1" in a.get("acks", []), str(a)[:300])
+        me = r.get("midexpire", {})
+        check("expired while the startup brief ran: checked again "
+              "right before it goes, so not handed over, and acked",
+              not any("msg-x1" in p for p in me.get("prompts", []))
+              and "x1" in me.get("acks", []), str(me)[:300])
 
         # --- resume ----------------------------------------------------------
         rs = r.get("resume", {})

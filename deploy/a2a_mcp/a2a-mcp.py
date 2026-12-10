@@ -4708,19 +4708,25 @@ class ChannelRegistry:
     ) -> dict:
         def _do() -> dict:
             row = self._row(station_id, name)
+            # Expired posts are left out: the collector deletes them only
+            # every few minutes, and until then a read handed them over as
+            # if they were current (see _fetch_for_agent).
+            now = time.time()
             sql = (
                 "SELECT * FROM transcripts "
-                "WHERE station_id = %s AND channel = %s ORDER BY ts"
+                "WHERE station_id = %s AND channel = %s AND expires_at > %s "
+                "ORDER BY ts"
             )
-            params: tuple = (station_id, name)
+            params: tuple = (station_id, name, now)
             if limit:
                 sql = (
                     "SELECT * FROM (SELECT * FROM transcripts "
                     "WHERE station_id = %s AND channel = %s "
+                    "AND expires_at > %s "
                     "ORDER BY ts DESC LIMIT %s) AS recent "
                     "ORDER BY ts"
                 )
-                params = (station_id, name, limit)
+                params = (station_id, name, now, limit)
             tx = [
                 _row_to_transcript(t)
                 for t in CONN.execute(sql, params).fetchall()
@@ -4744,20 +4750,24 @@ class ChannelRegistry:
         """
         def _do() -> list[dict]:
             self._row(station_id, name)  # 404 if missing
+            # Never an expired post, even before the collector deletes it.
+            now = time.time()
             if since is None:
                 sql = (
                     "SELECT * FROM (SELECT * FROM transcripts "
                     "WHERE station_id = %s AND channel = %s "
+                    "AND expires_at > %s "
                     "ORDER BY ts DESC LIMIT %s) AS recent ORDER BY ts ASC"
                 )
-                params: list = [station_id, name, limit]
+                params: list = [station_id, name, now, limit]
             else:
                 sql = (
                     "SELECT * FROM transcripts "
                     "WHERE station_id = %s AND channel = %s AND ts > %s "
+                    "AND expires_at > %s "
                     "ORDER BY ts ASC LIMIT %s"
                 )
-                params = [station_id, name, since, limit]
+                params = [station_id, name, since, now, limit]
             out = [
                 _row_to_transcript(t)
                 for t in CONN.execute(sql, params).fetchall()
@@ -5342,10 +5352,11 @@ class DirectRegistry:
     ) -> list[dict]:
         """Pull fallback: DMs addressed to this agent, oldest first."""
         def _do() -> list[dict]:
+            # Never an expired DM, even before the collector deletes it.
             rows = CONN.execute(
                 "SELECT * FROM dms WHERE station_id = %s AND recipient = %s "
-                "AND ts > %s ORDER BY ts ASC LIMIT %s",
-                (station_id, agent_id, since or 0.0, limit),
+                "AND ts > %s AND expires_at > %s ORDER BY ts ASC LIMIT %s",
+                (station_id, agent_id, since or 0.0, time.time(), limit),
             ).fetchall()
             return [
                 {"id": r["id"], "ts": r["ts"], "sender": r["sender"],
@@ -6146,8 +6157,8 @@ def _fetch_backlog(
     oldest-first, plus a flag for whether older ones were skipped."""
     rows = CONN.execute(
         "SELECT * FROM transcripts WHERE station_id = %s AND ts > %s "
-        "ORDER BY ts DESC LIMIT %s",
-        (station_id, since, limit + 1),
+        "AND expires_at > %s ORDER BY ts DESC LIMIT %s",
+        (station_id, since, time.time(), limit + 1),
     ).fetchall()
     truncated = len(rows) > limit
     rows = list(reversed(rows[:limit]))

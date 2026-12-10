@@ -1497,6 +1497,9 @@ def courier_tick():
         return                           # this qwen has only just started
     if _state["refused"] and not route["path"]:
         return
+    # Again, right before the batch is taken: input_route() reads files and
+    # may ask ps, and a message may have expired meanwhile.
+    _drop_expired(time.time())
     with _mx:
         if not _queue or _braked(now):
             return

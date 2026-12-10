@@ -1051,6 +1051,10 @@ async function core(host) {
       // waiting on a model to finish thinking.
       await brief(target)
       while (queue.length) {
+        // Again, right before it goes: the awaits above (the session list,
+        // the brief) take time, and a message may have expired during them.
+        dropExpired()
+        if (!queue.length) break
         // Everything waiting goes over as ONE message, up to the cap: one by
         // one, a burst held through a V1 turn was a turn per message after
         // it, the last answered long after it came.

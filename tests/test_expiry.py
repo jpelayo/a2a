@@ -153,6 +153,43 @@ def main() -> int:
         "AND r.msg_id NOT IN (SELECT id FROM dms)").fetchone()["c"]
     check("its receipts went with it", orphans == 0, f"{orphans} orphaned")
 
+    # --- reads never hand over an expired message, collector or not -------
+    # The collector runs every few minutes; until it does, an expired row is
+    # still in the table. read_channel, get_channel, read_dms and the
+    # agentless stream used to return it then, as if it were current.
+    asyncio.run(b.CHANNELS.post(ST, "ops", "poster", "stale post",
+                                expires_in="1s"))
+    asyncio.run(b.CHANNELS.post(ST, "ops", "poster", "fresh post"))
+    asyncio.run(b.DIRECT.send(ST, "poster", "alice", "stale dm",
+                              expires_in="1s"))
+    asyncio.run(b.DIRECT.send(ST, "poster", "alice", "fresh dm"))
+    time.sleep(1.2)
+    still = [r["text"] for r in b.CONN.execute(
+        "SELECT text FROM transcripts UNION ALL SELECT text FROM dms")]
+    check("the expired rows are still in the tables (no collect yet)",
+          "stale post" in still and "stale dm" in still, str(still))
+
+    def texts(rows):
+        return [m.get("text") for m in rows]
+
+    reads = {
+        "read_channel (newest)": texts(asyncio.run(
+            b.CHANNELS.messages_since(ST, "ops", None, 50))),
+        "read_channel (since)": texts(asyncio.run(
+            b.CHANNELS.messages_since(ST, "ops", 0.0, 50))),
+        "get_channel (all)": texts(asyncio.run(
+            b.CHANNELS.get(ST, "ops"))["transcript"]),
+        "get_channel (limit)": texts(asyncio.run(
+            b.CHANNELS.get(ST, "ops", 50))["transcript"]),
+        "the agentless stream": texts(b._fetch_backlog(ST, 0.0, 50)[0]),
+    }
+    for what, got in reads.items():
+        check(f"{what} leaves out the expired post and keeps the fresh one",
+              "stale post" not in got and "fresh post" in got, str(got))
+    got = texts(asyncio.run(b.DIRECT.inbox(ST, "alice")))
+    check("read_dms leaves out the expired DM and keeps the fresh one",
+          "stale dm" not in got and "fresh dm" in got, str(got))
+
     # --- acking still collects first, deadline or not ----------------------
     dm = asyncio.run(b.DIRECT.send(ST, "poster", "alice", "read me quickly",
                                    expires_in="30m"))

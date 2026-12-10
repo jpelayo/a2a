@@ -1189,6 +1189,9 @@ async function core(host) {
       // the server accepting it. What must never happen again is the queue
       // waiting on a model to finish thinking.
       await brief(target)
+      // Again, right before it goes: the awaits above (the session list,
+      // the brief) take time, and a message may have expired during them.
+      dropExpired()
       if (queue.length) {
         // Everything waiting goes over as ONE message, up to the cap: handed
         // over one by one, each was a turn of its own, the first starting a

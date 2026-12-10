@@ -48,7 +48,7 @@ const job = JSON.parse(process.argv[2])
 process.env.A2A_URL = "http://broker.invalid"
 process.env.A2A_TOKEN = "t"
 process.env.A2A_HELLO = "0"
-process.env.A2A_READ_ON_INIT = "0"
+process.env.A2A_READ_ON_INIT = job.name === "midexpire" ? "1" : "0"
 delete process.env.A2A_AGENT
 const A = join(job.root, "alpha")
 mkdirSync(A, { recursive: true })
@@ -63,7 +63,10 @@ globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url))
   calls.push({ path: u.pathname, body: init.body ? JSON.parse(init.body) : null })
   if (u.pathname === "/me") return ok({ agent: KEY, registered: true, stations: ["s"] })
-  if (u.pathname === "/channels") return ok({ channels: [] })
+  if (u.pathname === "/channels") {
+    if (job.name === "midexpire") await wait(3000)
+    return ok({ channels: [] })
+  }
   if (u.pathname === "/stream") {
     const queue = []
     let wake = null
@@ -161,6 +164,17 @@ if (job.name === "stale" || job.name === "allexpired") {
   out.followups = followups()
   out.acks = acks()
 }
+// The startup brief is slow (its channel list takes 3 s, started at boot) and
+// the only message arrives while it runs and expires 1 s later: current when
+// drain() starts, expired once the brief it waits on is done.
+if (job.name === "midexpire") {
+  while (!calls.some((c) => c.path === "/channels")) await wait(20)
+  const now = Date.now() / 1000
+  streams.at(-1).push({ ...msg("x1"), ts: now, expires_at: now + 1 })
+  await wait(4000)
+  out.followups = followups()
+  out.acks = acks()
+}
 if (job.name === "idle") {
   streams.at(-1).push(msg("m1"))
   await wait(600)
@@ -237,6 +251,11 @@ def main() -> int:
         check("all expired: no turn at all, and the message is acked",
               not a.get("followups") and "x1" in a.get("acks", []),
               str(a)[:300])
+        me = run(base, "midexpire")
+        check("expired while the startup brief ran: checked again "
+              "right before it goes, so not handed over, and acked",
+              not me.get("followups") and "x1" in me.get("acks", []),
+              str(me)[:300])
 
         i = run(base, "idle")
         f = i.get("followups", [])
